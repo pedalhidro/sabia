@@ -13,7 +13,9 @@ Cobre as propriedades que importam:
      fora da espec. de mídia das shapes);
   3. publicar AO VIVO sem confirmação → 409; canal sem config → 400;
   4. rascunho (is_posted=false) não chama a rede e fica ph:isPosted false;
-  5. /api/announcements lista o que foi gravado.
+  5. /api/announcements lista o que foi gravado;
+  6. editar evento da Agenda manda pro provedor SÓ o que mudou (PATCH), com a
+     trava de confirmação, sem janela de 24h, e o registro acompanha.
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import json
 import os
 import sys
 import tempfile
+import urllib.error
 import urllib.parse
 from pathlib import Path
 
@@ -49,6 +52,7 @@ import instagram  # noqa: E402
 
 # ── APIs falsas ───────────────────────────────────────────────────────────────
 CALLS: list[tuple[str, str]] = []   # (host+path, corpo decodificado)
+PATCHES: list[tuple[str, dict]] = []  # (url, corpo JSON) dos events.patch da Agenda
 
 
 class _Resp(io.BytesIO):
@@ -78,6 +82,15 @@ def fake_urlopen(req, *a, **kw):
             r = _Resp(b"")          # events.delete responde 204 sem corpo
             r.status = 204
             return r
+    # Edição de evento (PATCH) — antes do handler de criação, que exige o
+    # evento inteiro. O evento "sumiu" foi apagado direto na Google Agenda.
+    if method == "PATCH" and "googleapis.com/calendar" in url and "/events/" in url:
+        if url.endswith("/events/sumiu"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(
+                json.dumps({"error": {"code": 404, "message": "Not Found"}}).encode()))
+        PATCHES.append((url, json.loads(body)))
+        return _json({"id": url.rsplit("/", 1)[-1],
+                      "htmlLink": "https://www.google.com/calendar/event?eid=ev1"})
     if "whapi" in url:
         return _json({"sent": True, "message": {"id": "wa-1"}})
     if "api.telegram.org" in url:
@@ -499,6 +512,168 @@ _Cfg.ANTHROPIC_API_KEY = ""
 r = client.post("/api/alt-suggest", files={"image": ("f.png", PNG, "image/png")})
 check("sem ANTHROPIC_API_KEY → 503", r.status_code == 503, f"got {r.status_code}")
 _Cfg.ANTHROPIC_API_KEY = _old_key
+
+print("\n10) editar evento da Agenda: PATCH só do que mudou, confirmação, sem janela de 24h")
+DCT = ttl_store.DCTERMS
+
+def update_ann(iri, confirm=True, **fields):
+    return client.post("/api/announcements/update",
+                       data={"iri": iri, "confirm": str(confirm).lower(), **fields})
+
+r = publish("gcal", title="Pedal do Tietê", text="Saída 8h.",
+            event_start="2026-09-06T08:00", event_location="Praça A")
+item = client.get("/api/announcements", params={"channel": "gcal"}).json()[0]
+ev_iri = item["iri"]
+check("lista traz editable + os campos completos pro form",
+      item["editable"] is True and item["fields"] == {
+          "title": "Pedal do Tietê", "text": "Saída 8h.",
+          "event_start": "2026-09-06T08:00:00", "event_end": "2026-09-06T11:00:00",
+          "event_location": "Praça A"}, str(item))
+check("canal sem edição não vem editable",
+      all(i["editable"] is False and "fields" not in i for i in
+          client.get("/api/announcements", params={"channel": "telegram"}).json()))
+same = dict(title="Pedal do Tietê", text="Saída 8h.", event_start="2026-09-06T08:00",
+            event_end="2026-09-06T11:00", event_location="Praça A")
+
+# sem confirmação → 409, nada vai pra rede e o registro não muda
+n = len(PATCHES)
+r = update_ann(ev_iri, confirm=False, **{**same, "event_location": "Praça B"})
+check("editar ao vivo sem confirmação → 409", r.status_code == 409
+      and r.json().get("needs_confirm") and len(PATCHES) == n, r.text[:140])
+check("409 não mexe no registro",
+      str(dataset().value(rdflib.URIRef(ev_iri), SCHEMA.location)) == "Praça A")
+
+# mudou só o local → o PATCH leva SÓ o local (o resto do evento fica intacto)
+r = update_ann(ev_iri, **{**same, "event_location": "Praça B"})
+check("editar responde ok e diz o que mudou", r.status_code == 200 and r.json()["ok"]
+      and r.json()["changed"] == ["event_location"], r.text[:160])
+check("PATCH no evento certo, só com o campo alterado",
+      len(PATCHES) == n + 1 and PATCHES[-1][0].endswith("/events/ev1")
+      and PATCHES[-1][1] == {"location": "Praça B"}, str(PATCHES[-1:]))
+g = dataset()
+ev = rdflib.URIRef(ev_iri)
+check("registro: local novo, início intacto, dcterms:modified carimbado",
+      str(g.value(ev, SCHEMA.location)) == "Praça B"
+      and str(g.value(ev, SCHEMA.startDate)) == "2026-09-06T08:00:00"
+      and g.value(ev, DCT.modified) is not None)
+check("registro: data de publicação e id do provedor não mudam",
+      str(g.value(ev, DCT.date)) == item["date"]
+      and str(g.value(ev, PH.providerMessageId)) == "ev1")
+check("SHACL conforma depois de editar", r.json()["validation"]["conforms"],
+      str(r.json()["validation"]["violations"]))
+
+# mudou o horário → início E fim vão juntos, com o fuso; fim vazio = início + 3h
+r = update_ann(ev_iri, **{**same, "event_location": "Praça B",
+                          "event_start": "2026-09-06T09:30", "event_end": ""})
+check("mudar o início manda start+end com timeZone",
+      r.status_code == 200 and PATCHES[-1][1] == {
+          "start": {"dateTime": "2026-09-06T09:30:00", "timeZone": "America/Sao_Paulo"},
+          "end": {"dateTime": "2026-09-06T12:30:00", "timeZone": "America/Sao_Paulo"}},
+      str(PATCHES[-1:]))
+check("registro acompanha o horário novo",
+      str(dataset().value(ev, SCHEMA.endDate)) == "2026-09-06T12:30:00")
+
+# título + descrição apagada → summary novo e description "" (limpa no provedor)
+now_ = dict(title="Pedal do Tietê", text="Saída 8h.", event_start="2026-09-06T09:30",
+            event_end="2026-09-06T12:30", event_location="Praça B")
+r = update_ann(ev_iri, **{**now_, "title": "Pedal do Tietê (adiado)", "text": ""})
+check("título novo + descrição apagada",
+      r.status_code == 200 and PATCHES[-1][1] == {"summary": "Pedal do Tietê (adiado)",
+                                                   "description": ""}, str(PATCHES[-1:]))
+g = dataset()
+check("descrição apagada some do registro (e o SHACL segue conforme)",
+      g.value(ev, SCHEMA.description) is None and r.json()["validation"]["conforms"])
+check("uma só dcterms:modified, mesmo editando várias vezes",
+      len(list(g.objects(ev, DCT.modified))) == 1)
+
+# nada mudou → nem rede, nem carimbo
+n, before = len(PATCHES), str(g.value(ev, DCT.modified))
+r = update_ann(ev_iri, **{**now_, "title": "Pedal do Tietê (adiado)", "text": ""})
+check("nada mudou → ok, changed vazio, sem rede", r.status_code == 200
+      and r.json()["changed"] == [] and len(PATCHES) == n, r.text[:140])
+check("nada mudou → dcterms:modified não anda",
+      str(dataset().value(ev, DCT.modified)) == before)
+
+# limites e erros viram 400/404 ANTES de ir à rede
+r = update_ann(ev_iri, **{**now_, "title": ""})
+check("editar sem título → 400", r.status_code == 400, f"got {r.status_code}")
+r = update_ann(ev_iri, **{**now_, "event_end": "2026-09-06T09:00"})
+check("editar com fim antes do início → 400", r.status_code == 400, f"got {r.status_code}")
+r = update_ann(ev_iri, **{**now_, "text": "x" * 2151})
+check("editar com descrição >2150 → 400", r.status_code == 400, f"got {r.status_code}")
+r = update_ann(ev_iri, **{**now_, "event_location": "x" * 256})
+check("editar com local >255 → 400", r.status_code == 400 and "255" in r.text, r.text[:120])
+check("nenhum 400 foi pra rede", len(PATCHES) == n)
+r = update_ann(str(PH["cal-nao-existe"]), **now_)
+check("IRI desconhecido → 404", r.status_code == 404, f"got {r.status_code}")
+tg_iri = client.get("/api/announcements", params={"channel": "telegram"}).json()[0]["iri"]
+r = update_ann(tg_iri, **now_)
+check("canal sem edição → 400", r.status_code == 400 and "editar" in r.text, r.text[:120])
+r = publish("gcal", title="Local comprido", event_start="2026-09-06T08:00",
+            event_location="x" * 256)
+check("publicar com local >255 → 400 (espelha o shape)", r.status_code == 400, f"got {r.status_code}")
+
+# sem janela de 24h: evento publicado há anos segue editável (apagar, não)
+ttl_store.add_channel_announcement(
+    "gcal", "antigo", title="Pedal antigo", is_posted=True, provider_id="ev-old",
+    event_start="2026-10-04T08:00:00", event_end="2026-10-04T11:00:00",
+    when=datetime(2020, 1, 1, tzinfo=timezone.utc))
+old_ev = str(PH["cal-antigo"])
+it = next(i for i in client.get("/api/announcements", params={"channel": "gcal"}).json()
+          if i["iri"] == old_ev)
+check("evento antigo: editable sim, deletable não", it["editable"] and not it["deletable"], str(it))
+r = update_ann(old_ev, title="Pedal antigo", event_start="2026-10-11T08:00",
+               event_end="2026-10-11T11:00")
+check("evento antigo edita (PATCH no id dele)", r.status_code == 200
+      and PATCHES[-1][0].endswith("/events/ev-old"), r.text[:140])
+
+# provedor recusa (evento apagado direto na Agenda) → 422 e o registro FICA como estava
+ttl_store.add_channel_announcement(
+    "gcal", "sumiu", title="Evento que sumiu", is_posted=True, provider_id="sumiu",
+    event_start="2026-10-04T08:00:00", event_end="2026-10-04T11:00:00")
+gone = str(PH["cal-sumiu"])
+r = update_ann(gone, title="Outro título", event_start="2026-10-04T08:00",
+               event_end="2026-10-04T11:00")
+check("provedor recusa → 422 com o motivo", r.status_code == 422 and "404" in r.text, r.text[:140])
+check("recusado: registro intacto",
+      str(dataset().value(rdflib.URIRef(gone), DCT.title)) == "Evento que sumiu")
+
+# publicado sem id do provedor (registro antigo): não aparece editável e a rota recusa
+ttl_store.add_channel_announcement(
+    "gcal", "semid", title="Sem id", is_posted=True,
+    event_start="2026-10-04T08:00:00", event_end="2026-10-04T11:00:00")
+noid = str(PH["cal-semid"])
+it = next(i for i in client.get("/api/announcements", params={"channel": "gcal"}).json()
+          if i["iri"] == noid)
+r = update_ann(noid, title="Com título novo", event_start="2026-10-04T08:00",
+               event_end="2026-10-04T11:00")
+check("publicado sem id do provedor: não editável, rota → 422",
+      it["editable"] is False and r.status_code == 422, r.text[:140])
+
+# rascunho: edita só o registro, sem rede e sem confirmação
+r = publish("gcal", title="Rascunho de evento", event_start="2026-11-01T08:00", posted=False)
+draft = next(i for i in client.get("/api/announcements", params={"channel": "gcal"}).json()
+             if i["title"] == "Rascunho de evento")
+n = len(CALLS)
+r = update_ann(draft["iri"], confirm=False, title="Rascunho revisado",
+               event_start="2026-11-01T08:00", event_location="Largo da Batata")
+check("rascunho: editável, salva sem rede nem confirmação",
+      draft["editable"] and r.status_code == 200 and len(CALLS) == n, r.text[:140])
+g = dataset()
+d = rdflib.URIRef(draft["iri"])
+check("rascunho: registro alterado e segue rascunho",
+      str(g.value(d, DCT.title)) == "Rascunho revisado"
+      and str(g.value(d, SCHEMA.location)) == "Largo da Batata"
+      and str(g.value(d, PH.isPosted)).lower() == "false")
+
+# DRY_RUN: altera o registro, não toca a rede (nem pede confirmação)
+Cfg.DRY_RUN = True
+n = len(CALLS)
+r = update_ann(ev_iri, confirm=False, **{**now_, "title": "Pedal do Tietê (dry)", "text": ""})
+check("dry-run: registro alterado sem rede", r.status_code == 200
+      and r.json()["result"]["dry_run"] and len(CALLS) == n
+      and str(dataset().value(ev, DCT.title)) == "Pedal do Tietê (dry)", r.text[:140])
+Cfg.DRY_RUN = False
 
 print("\n" + ("TUDO PASSOU" if not FAILURES else f"{len(FAILURES)} FALHAS: {FAILURES}"))
 sys.exit(1 if FAILURES else 0)

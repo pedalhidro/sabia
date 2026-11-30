@@ -12,7 +12,7 @@ canal, cada uma com **preview ao vivo**, limites e validação próprios:
 | Mastodon | API da instância | ≤500 | ≤4, em ordem |
 | Reddit | API oficial (app "script") | título ≤300 + corpo ≤40000 | viram links no corpo |
 | E-mail | SMTP | assunto ≤255 + corpo | anexos |
-| Agenda | Google Calendar API v3 (evento na agenda que o [calendario.pedalhidrografi.co](https://calendario.pedalhidrografi.co) exibe) | título ≤255 + descrição ≤2150 + início/fim/local | — |
+| Agenda | Google Calendar API v3 (evento na agenda que o [calendario.pedalhidrografi.co](https://calendario.pedalhidrografi.co) exibe) — **cria e edita** | título ≤255 + descrição ≤2150 + início/fim/local ≤255 | — |
 
 **Texto alternativo (acessibilidade):** cada imagem tem um campo Alt
 (`schema:description` no RDF) — ideal em todo canal (Aviso SHACL) e
@@ -80,6 +80,29 @@ os presets e a proporção ⭐ vêm das shapes, e o resultado sai JPEG 1080px (o
 único formato que o Instagram publica). Cada publicação é gravada no dataset
 TTL na forma que o shape do canal espera (`definitions/shapes.ttl`) e validada
 com SHACL.
+
+### Editar um evento da Agenda (✎)
+
+Na aba 📅 Agenda, cada evento da lista "Anúncios já registrados" tem um **✎
+editar**: ele reabre o evento no formulário (o que estava sendo composto fica
+guardado e volta ao salvar/cancelar) e o botão vira **Salvar alterações**.
+
+- O formulário manda o evento inteiro pro `POST /api/announcements/update`; a
+  rota compara com o registro e manda pra Google Agenda **só os campos que
+  mudaram** (`events.patch`). O que alguém ajustou direto na agenda e a app
+  não tocou (convidados, cor, lembretes, outro campo) continua lá. Descrição
+  ou local em branco **limpam** o campo no evento.
+- Mudou o início? O fim acompanha (mantém a duração), como na própria Google
+  Agenda — ajuste o fim à mão se a duração também mudou.
+- Evento publicado: mesma trava de confirmação do publicar (409 sem
+  `confirm`). Altera **primeiro** na agenda e só então o registro — se a
+  agenda recusar (ex.: o evento foi apagado por lá), nada muda aqui.
+- Rascunho: altera só o registro, sem rede.
+- **Sem janela de 24h** (diferente do ✕ apagar): evento muda até o dia do
+  passeio. O registro ganha `dcterms:modified`; `dcterms:date` segue sendo a
+  data da publicação.
+- Evento publicado sem `ph:providerMessageId` (registro antigo, de antes de a
+  app guardar o id) não ganha o ✎ — edite direto na Google Agenda.
 
 As **especificações de mídia** (proporção recomendada, tamanho máximo, formatos
 aceitos — incl. vídeo, ainda não enviado pela app) moram como anotações nas
@@ -211,8 +234,8 @@ cd app && python test_channels.py      # demais canais: APIs falsas (Whapi/Teleg
 O `test_channels.py` cobre a forma RDF de cada canal (imagem única no
 WhatsApp, lista ordenada no Telegram/Mastodon, conjunto no Reddit/e-mail), os
 limites que viram 400 (texto, contagem, formato e tamanho de imagem — lidos
-das shapes), a trava de confirmação (409), canal sem config (400) e rascunhos
-sem chamada de rede.
+das shapes), a trava de confirmação (409), canal sem config (400), rascunhos
+sem chamada de rede e a edição de evento da Agenda (PATCH só do que mudou).
 
 Cobre o carrossel, a trava de engajamento e o fato de que os tipos derivados
 pelas `sh:rule` (`ph:AppOwnedInstagramPost`, `ph:DeletableInstagramPost`)

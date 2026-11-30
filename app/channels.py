@@ -15,7 +15,8 @@ Canais e provedores:
             imagens entram como links no corpo (upload nativo exige lease S3)
   email     SMTP com as imagens anexadas
   gcal      Google Calendar API v3 — cria o evento na agenda do grupo (a mesma
-            que calendario.pedalhidrografi.co exibe). Credencial via ADC
+            que calendario.pedalhidrografi.co exibe) e EDITA um já publicado
+            (events.patch, só os campos que mudaram). Credencial via ADC
             (google-auth, já presente pelo google-cloud-storage): na Cloud Run
             é a conta de serviço de runtime — compartilhe a agenda com ela.
 """
@@ -95,6 +96,29 @@ def delete(channel: str, provider_id: str) -> dict:
     if not provider_id:
         raise PublishError("Anúncio sem id do provedor — não dá pra apagar na rede.")
     return fn(provider_id)
+
+
+def update(channel: str, provider_id: str, *, title: Optional[str] = None,
+           text: Optional[str] = None, event_start: Optional[str] = None,
+           event_end: Optional[str] = None, location: Optional[str] = None) -> dict:
+    """Altera um anúncio JÁ PUBLICADO no provedor do canal — hoje só a Agenda
+    (events.patch). Passe SÓ o que mudou (quem chama compara com o registro);
+    None = não mexe, então o resto do evento fica como está no provedor.
+    Devolve {"updated", "permalink", "dry_run"}."""
+    if Config.DRY_RUN:
+        return {"updated": False, "permalink": "", "dry_run": True}
+    fns = {
+        "gcal": lambda: update_gcal(provider_id, title=title, description=text,
+                                    event_start=event_start, event_end=event_end,
+                                    location=location),
+    }
+    fn = fns.get(channel)
+    if fn is None:
+        raise PublishError(f"O canal {channel} não suporta editar.")
+    if not provider_id:
+        raise PublishError("Anúncio sem id do provedor — não dá pra editar na rede "
+                           "(altere direto no provedor).")
+    return fn()
 
 
 def delete_telegram(message_id: str) -> dict:
@@ -387,3 +411,40 @@ def publish_gcal(title: str, description: str, *, event_start: str,
     if not res.get("id"):
         raise PublishError(f"Agenda não confirmou o evento: {json.dumps(res, ensure_ascii=False)[:300]}")
     return {"id": res["id"], "permalink": res.get("htmlLink", ""), "dry_run": False}
+
+
+def update_gcal(event_id: str, *, title: Optional[str] = None,
+                description: Optional[str] = None, event_start: Optional[str] = None,
+                event_end: Optional[str] = None, location: Optional[str] = None) -> dict:
+    """Altera um evento da agenda do grupo (events.patch). Só os campos
+    passados (≠ None) vão no corpo — o PATCH deixa o resto do evento intacto,
+    então o que alguém ajustou direto na Google Agenda (convidados, cor,
+    lembretes, um campo que a app não mexeu) sobrevive. String vazia LIMPA o
+    campo (descrição/local). Início e fim vão sempre juntos, com o fuso."""
+    cal = Config.GCAL_CALENDAR_ID
+    if not cal:
+        raise PublishError(f"Agenda não configurada — defina {REQUIRED_ENV['gcal']}.")
+    patch: dict = {}
+    if title is not None:
+        patch["summary"] = title
+    if description is not None:
+        patch["description"] = description
+    if location is not None:
+        patch["location"] = location
+    if event_start is not None or event_end is not None:
+        if not (event_start and event_end):
+            raise PublishError("Pra mudar o horário, mande início E fim do evento.")
+        patch["start"] = {"dateTime": event_start, "timeZone": Config.GCAL_TIMEZONE}
+        patch["end"] = {"dateTime": event_end, "timeZone": Config.GCAL_TIMEZONE}
+    if not patch:
+        return {"updated": False, "permalink": "", "dry_run": False}
+    res, _ = _http_json(
+        "PATCH",
+        f"https://www.googleapis.com/calendar/v3/calendars/{urllib.parse.quote(cal)}"
+        f"/events/{urllib.parse.quote(event_id)}",
+        headers={"Authorization": f"Bearer {_google_token()}",
+                 "Content-Type": "application/json"},
+        data=json.dumps(patch).encode())
+    if not res.get("id"):
+        raise PublishError(f"Agenda não confirmou a alteração: {json.dumps(res, ensure_ascii=False)[:300]}")
+    return {"updated": True, "permalink": res.get("htmlLink", ""), "dry_run": False}

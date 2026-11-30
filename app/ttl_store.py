@@ -82,6 +82,12 @@ INSTAGRAM_MAX_TEXT = 2150
 # deleteMessage, Mastodon DELETE /statuses, Whapi DELETE /messages, Agenda
 # events.delete). Reel/e-mail não têm des-envio; o Instagram tem fluxo próprio.
 DELETABLE_CHANNELS = {"telegram", "mastodon", "whatsapp", "gcal"}
+# Canais em que a app EDITA um anúncio já gravado — hoje só a Agenda
+# (events.patch). SEM janela de 24h, de propósito: apagar é desfazer um engano
+# fresco, mas evento de agenda muda até o dia do passeio (choveu, o ponto de
+# encontro mudou) — corrigir a agenda é manter o anúncio certo, não reescrever
+# história. A alteração fica marcada no registro (dcterms:modified).
+EDITABLE_CHANNELS = {"gcal"}
 # Texto alternativo: até 500 caracteres (espelha a ph:AnnouncementImageAltTextShape
 # — conciso pra leitor de tela, mas com espaço pra transcrever um cartaz).
 MAX_ALT_CHARS = 500
@@ -448,7 +454,7 @@ def channel_announcements(g: rdflib.Graph, channel: str) -> List[dict]:
         deletable = (not posted) or (channel in DELETABLE_CHANNELS
                                      and pid is not None
                                      and announcement_age_ok(date))
-        out.append({
+        item = {
             "iri": str(s),
             "title": str(g.value(s, DCTERMS.title) or ""),
             "text": str(g.value(s, spec["text_prop"]) or "")[:200],
@@ -457,9 +463,69 @@ def channel_announcements(g: rdflib.Graph, channel: str) -> List[dict]:
             "is_posted": posted,
             "thumb": str(thumb) if thumb else None,
             "deletable": deletable,
-        })
+            # Rascunho edita sempre (é só registro); publicado precisa do id
+            # do provedor pra alterar na rede. Sem janela de tempo — ver
+            # EDITABLE_CHANNELS.
+            "editable": channel in EDITABLE_CHANNELS and (not posted or pid is not None),
+        }
+        if channel in EDITABLE_CHANNELS:
+            # conteúdo completo, pro "editar" da aba reabrir o anúncio no form
+            item["fields"] = announcement_fields(g, str(s), channel)
+        out.append(item)
     out.sort(key=lambda p: p["date"], reverse=True)
     return out
+
+
+def announcement_fields(g: rdflib.Graph, iri: str, channel: str) -> dict:
+    """Os campos EDITÁVEIS do anúncio como estão no registro (texto inteiro,
+    sem corte): é o que o form de edição reabre e contra o que o
+    /api/announcements/update compara pra mandar ao provedor só o que mudou."""
+    s, spec = URIRef(iri), CHANNELS[channel]
+    return {
+        "title": str(g.value(s, DCTERMS.title) or ""),
+        "text": str(g.value(s, spec["text_prop"]) or ""),
+        "event_start": str(g.value(s, SCHEMA.startDate) or ""),
+        "event_end": str(g.value(s, SCHEMA.endDate) or ""),
+        "event_location": str(g.value(s, SCHEMA.location) or ""),
+    }
+
+
+def update_channel_announcement(
+    g: rdflib.Graph,
+    iri: str,
+    channel: str,
+    *,
+    title: str,
+    text: str,
+    event_start: str,
+    event_end: str,
+    event_location: str,
+    permalink: Optional[str] = None,
+    when: Optional[datetime] = None,
+) -> None:
+    """Troca os campos editáveis do anúncio NO GRAFO (quem chama salva) e
+    carimba dcterms:modified. Campo vazio some do registro (ex.: local
+    apagado) — igual ao add_channel_announcement, que só grava o que tem
+    valor. dcterms:date (quando foi publicado) e o id do provedor NÃO mudam:
+    é o mesmo anúncio, alterado."""
+    s, spec = URIRef(iri), CHANNELS[channel]
+    new = [
+        (DCTERMS.title, title, None),
+        (spec["text_prop"], text, None),
+        (SCHEMA.startDate, event_start, XSD.dateTime),
+        (SCHEMA.endDate, event_end, XSD.dateTime),
+        (SCHEMA.location, event_location, None),
+    ]
+    for prop, value, datatype in new:
+        g.remove((s, prop, None))
+        if value:
+            g.add((s, prop, Literal(value, datatype=datatype) if datatype else Literal(value)))
+    if permalink:
+        g.remove((s, PH.permalink, None))
+        g.add((s, PH.permalink, Literal(permalink, datatype=XSD.anyURI)))
+    g.remove((s, DCTERMS.modified, None))
+    g.add((s, DCTERMS.modified, Literal((when or datetime.now(timezone.utc)).isoformat(),
+                                        datatype=XSD.dateTime)))
 
 
 def find_announcement(g: rdflib.Graph, iri: str):

@@ -53,6 +53,16 @@ ph:TourAnnouncementShape a sh:NodeShape ;
         sh:maxCount 1 ;
         sh:datatype xsd:string ;
         sh:message "Se declarado, ph:providerMessageId é UM literal string (id do anúncio no provedor do canal)."@pt ;
+    ] ;
+    # Anúncio EDITADO pela app depois de gravado (hoje só o evento da Agenda):
+    # dcterms:date segue sendo quando foi publicado; dcterms:modified, a
+    # última alteração.
+    sh:property [
+        sh:path dcterms:modified ;
+        sh:severity sh:Violation ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:dateTime ;
+        sh:message "Se declarado, dcterms:modified é UM xsd:dateTime (última alteração do anúncio)."@pt ;
     ] .
 
 # Imagem de anúncio — leve, SEM exigência de coordenada/timestamp (o Instagram

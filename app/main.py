@@ -17,6 +17,7 @@ import re
 import secrets
 import unicodedata
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List
 
@@ -173,6 +174,94 @@ def delete_announcement(iri: str = Form(...)) -> JSONResponse:
     return JSONResponse({"ok": True, "channel": channel, "provider": provider})
 
 
+@app.post("/api/announcements/update")
+def update_announcement(
+    iri: str = Form(...),
+    title: str = Form(""),
+    text: str = Form(""),
+    event_start: str = Form(""),   # ISO-8601 local (datetime-local)
+    event_end: str = Form(""),     # vazio = início + 3h, igual ao publicar
+    event_location: str = Form(""),
+    confirm: str = Form("false"),
+) -> JSONResponse:
+    """Edita um anúncio já gravado — hoje só o evento da Agenda
+    (ttl_store.EDITABLE_CHANNELS). O form manda o evento INTEIRO; a rota
+    compara com o registro e manda pro provedor SÓ os campos que mudaram
+    (events.patch), então o que foi ajustado direto na Google Agenda e a app
+    não tocou continua lá. Publicado: altera PRIMEIRO no provedor e só então o
+    registro, com a mesma trava de confirmação do publicar (409). Rascunho: só
+    o registro. Sem janela de 24h — ver EDITABLE_CHANNELS."""
+    g = ttl_store.load_dataset()
+    channel, info = ttl_store.find_announcement(g, iri)
+    if channel is None:
+        return JSONResponse({"ok": False, "error": "Anúncio não encontrado."}, status_code=404)
+
+    def bad(msg: str) -> JSONResponse:
+        return JSONResponse({"ok": False, "error": msg}, status_code=400)
+
+    if channel not in ttl_store.EDITABLE_CHANNELS:
+        return bad(f"O canal {channel} não suporta editar por aqui.")
+    spec = ttl_store.CHANNELS[channel]
+
+    # Mesmas regras do publicar (o shape é o mesmo): barra ANTES de ir à rede.
+    title, text, event_location = title.strip(), text.strip(), event_location.strip()
+    if spec["needs_title"] and not title:
+        return bad("Falta o título/assunto (obrigatório neste canal).")
+    if spec["needs_text"] and not text:
+        return bad("Falta o texto da mensagem.")
+    if len(text) > spec["max_text"]:
+        return bad(f"Texto com {len(text)} caracteres — máximo do canal é {spec['max_text']}.")
+    if len(title) > spec["max_title"]:
+        return bad(f"Título com {len(title)} caracteres — máximo do canal é {spec['max_title']}.")
+    try:
+        event_start, event_end = _event_window(event_start, event_end)
+    except ValueError as exc:
+        return bad(str(exc))
+    if len(event_location) > MAX_EVENT_LOCATION:
+        return bad(f"Local com {len(event_location)} caracteres — máximo é {MAX_EVENT_LOCATION}.")
+
+    new = {"title": title, "text": text, "event_start": event_start,
+           "event_end": event_end, "event_location": event_location}
+    old = ttl_store.announcement_fields(g, iri, channel)
+    changed = [k for k in new if new[k] != old[k]]
+    result = {"updated": False, "permalink": "", "dry_run": Config.DRY_RUN}
+    if not changed:
+        return JSONResponse({"ok": True, "channel": channel, "changed": [], "result": result})
+
+    if info["posted"]:
+        live = not Config.DRY_RUN
+        if live and confirm.lower() not in ("1", "true", "yes", "on"):
+            return JSONResponse(
+                {"ok": False, "needs_confirm": True,
+                 "error": f"Confirmação necessária para alterar AO VIVO ({channel})."},
+                status_code=409,
+            )
+        if live and not Config.channels_status().get(channel, {}).get("configured"):
+            return bad(f"Canal {channel} não configurado — defina {channels.REQUIRED_ENV[channel]}.")
+        moved = "event_start" in changed or "event_end" in changed
+        try:
+            result = channels.update(
+                channel, info["provider_id"] or "",
+                title=title if "title" in changed else None,
+                text=text if "text" in changed else None,
+                location=event_location if "event_location" in changed else None,
+                # horário: início e fim vão SEMPRE juntos
+                event_start=event_start if moved else None,
+                event_end=event_end if moved else None,
+            )
+        except PublishError as exc:
+            # 422 (não 502): ver o comentário no fluxo do Instagram.
+            log.warning("update %s falhou: %s", channel, exc)
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+
+    ttl_store.update_channel_announcement(
+        g, iri, channel, **new, permalink=result.get("permalink") or None)
+    ttl = g.serialize(format="turtle")
+    storage.write_ttl(ttl)
+    return JSONResponse({"ok": True, "channel": channel, "changed": changed,
+                         "result": result, "validation": ttl_store.validate(ttl)})
+
+
 def _classified_grid(g, limit: int = 10) -> list:
     """Fetch live metrics, run the SHACL rules, and return app-owned posts
     (newest first) flagged with appOwned/deletable per the SHACL classification.
@@ -256,6 +345,31 @@ def _slugify(text: str) -> str:
 def _parse_handles(raw: str) -> List[str]:
     """Accept comma/space/newline separated @handles."""
     return [h.lstrip("@") for h in re.split(r"[\s,]+", raw or "") if h.strip()]
+
+
+# Local do evento de agenda: até 255 caracteres (espelha a ph:CalendarEventShape).
+MAX_EVENT_LOCATION = 255
+
+
+def _event_window(event_start: str, event_end: str) -> tuple:
+    """(início, fim) do evento de agenda, normalizados pra ISO com segundos (o
+    datetime-local manda "…THH:MM" e a Calendar API exige RFC3339); sem fim, o
+    evento dura 3h (pedal típico). ValueError com a mensagem pro 400."""
+    if not event_start:
+        raise ValueError("Falta a data/hora de início do evento.")
+    try:
+        start_dt = datetime.fromisoformat(event_start)
+    except ValueError:
+        raise ValueError(f"Início inválido: {event_start!r} (use AAAA-MM-DDTHH:MM).")
+    end_dt = start_dt + timedelta(hours=3)
+    if event_end:
+        try:
+            end_dt = datetime.fromisoformat(event_end)
+        except ValueError:
+            raise ValueError(f"Fim inválido: {event_end!r} (use AAAA-MM-DDTHH:MM).")
+        if end_dt <= start_dt:
+            raise ValueError("O fim do evento precisa ser depois do início.")
+    return start_dt.isoformat(), end_dt.isoformat()
 
 
 @app.post("/api/publish")
@@ -486,24 +600,13 @@ async def _publish_channel(request: Request, channel: str, images: List[UploadFi
     if spec["needs_text"] and not text:
         return bad("Falta o texto da mensagem.")
     if spec.get("needs_event"):
-        # Normaliza pra ISO com segundos (o datetime-local manda "…THH:MM" e a
-        # Calendar API exige RFC3339); sem fim, o evento dura 3h (pedal típico).
-        from datetime import datetime, timedelta
-        if not event_start:
-            return bad("Falta a data/hora de início do evento.")
         try:
-            start_dt = datetime.fromisoformat(event_start)
-        except ValueError:
-            return bad(f"Início inválido: {event_start!r} (use AAAA-MM-DDTHH:MM).")
-        end_dt = start_dt + timedelta(hours=3)
-        if event_end:
-            try:
-                end_dt = datetime.fromisoformat(event_end)
-            except ValueError:
-                return bad(f"Fim inválido: {event_end!r} (use AAAA-MM-DDTHH:MM).")
-            if end_dt <= start_dt:
-                return bad("O fim do evento precisa ser depois do início.")
-        event_start, event_end = start_dt.isoformat(), end_dt.isoformat()
+            event_start, event_end = _event_window(event_start, event_end)
+        except ValueError as exc:
+            return bad(str(exc))
+        event_location = event_location.strip()
+        if len(event_location) > MAX_EVENT_LOCATION:
+            return bad(f"Local com {len(event_location)} caracteres — máximo é {MAX_EVENT_LOCATION}.")
     if len(text) > spec["max_text"]:
         return bad(f"Texto com {len(text)} caracteres — máximo do canal é {spec['max_text']}.")
     if title and len(title) > spec["max_title"]:

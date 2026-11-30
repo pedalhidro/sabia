@@ -77,9 +77,16 @@
   .ritem .rdel { flex:none; border:1px solid var(--line); background:#fff; color:#c2410c;
                  border-radius:6px; font-size:11px; padding:2px 6px; cursor:pointer; }
   .ritem .rdel:hover { background:#fff1f2; }
-  .ritem .rload { flex:none; border:1px solid var(--line); background:#fff; border-radius:6px;
+  .ritem .rload, .ritem .redit { flex:none; border:1px solid var(--line); background:#fff; border-radius:6px;
                   padding:2px 8px; font-size:12px; cursor:pointer; }
-  .ritem .rload:hover { background:#f5f5f5; }
+  .ritem .rload:hover, .ritem .redit:hover { background:#f5f5f5; }
+  .ritem.editing { border-color:var(--ig); background:#eaf5ff; }
+  /* faixa "editando…" no topo do painel (canais com edição — Agenda) */
+  .editbar { display:flex; gap:10px; align-items:center; margin:10px 0 2px; padding:10px 12px;
+             border:1px solid var(--ig); border-radius:8px; background:#eaf5ff; font-size:13px; }
+  .editbar span { flex:1; min-width:0; }
+  .editbar button { flex:none; border:1px solid var(--line); background:#fff; border-radius:6px;
+                    padding:4px 10px; font-size:12px; cursor:pointer; }
   /* alt-text: começa com 2 linhas, estica no arrasto até ~3; além disso rola */
   .altlist textarea.altin { min-height:2.9em; max-height:72px; resize:vertical;
                             font-size:13px; line-height:1.4; }
@@ -361,7 +368,7 @@ const CH = {
               hasTo:true, toLabel:"Para (vírgulas separam)", targetLabel:"lista" },
   gcal:     { label:"Agenda", icon:"📅", maxText:2150, maxImages:0, needsText:false,
               hasTitle:true, maxTitle:255, titleLabel:"Título do evento",
-              textLabel:"Descrição (opcional)", hasEvent:true,
+              textLabel:"Descrição (opcional)", hasEvent:true, editable:true,
               targetLabel:"Google Agenda (calendario.pedalhidrografi.co)" },
 };
 const ORDER = ["universal", "instagram", "reel", "whatsapp", "telegram", "mastodon", "reddit", "email", "gcal"];
@@ -383,6 +390,9 @@ const UNI = { files: [], urls: [], alts: [], cropHints: [] };
 let igAlts = [];                  // alt-text das imagens do IG (paralelo a files)
 let igHints = [];                 // enquadramentos do IG (paralelo a files)
 const DERIVED = {};               // canal → IRI do ph:UniversalPost de origem
+// Anúncio JÁ GRAVADO aberto pra edição no form do canal (hoje só a Agenda):
+// canal → {iri, posted, stash (o form de antes, devolvido ao sair), start}.
+const EDITING = {};
 // Matriz já gravada que está no editor (carregada da lista ou recém-registrada):
 // se nada mudou desde então, derivar/postar REUSA o IRI em vez de gravar outra.
 let UNI_SAVED = null;             // {iri, sig, files}
@@ -704,6 +714,7 @@ async function importFromAmora(){
   imgRefresh("universal");
   const ev = p.event || {};
   if ($("f-gcal-title")){
+    stopEdit("gcal", false);
     $("f-gcal-title").value = String(ev.title || p.title || "").slice(0, 255);
     $("f-gcal-text").value = String(ev.text || p.text || "").slice(0, 2150);
     if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(ev.start || "")) $("f-gcal-start").value = ev.start;
@@ -773,6 +784,7 @@ async function deriveUniversal(){
       render();
     } else {
       const c = CH[k];
+      stopEdit(k, false);   // conteúdo novo no form ≠ alterar o anúncio em edição
       $(`f-${k}-text`).value = text;
       if (c.hasTitle) $(`f-${k}-title`).value = fallbackTitle.slice(0, c.maxTitle);
       if (c.maxImages > 0 && !c.video && UNI.files.length){
@@ -859,6 +871,9 @@ function buildPane(k){
   const parts = [];
   parts.push(`<div class="target">→ ${c.targetLabel}${st.target ? `: <b>${escapeHtml(st.target)}</b>` : ""}
     ${st.configured ? "" : ' — <span style="color:#c2410c">não configurado (publica só em dry-run)</span>'}</div>`);
+  if (c.editable)
+    parts.push(`<div class="editbar" id="f-${k}-editbar" style="display:none">
+      <span id="f-${k}-editmsg"></span><button id="f-${k}-editcancel">Cancelar edição</button></div>`);
   if (c.hasTitle)
     parts.push(`<label>${c.titleLabel} <span class="count" id="f-${k}-titlecount">0 / ${c.maxTitle}</span></label>
       <input type="text" id="f-${k}-title" />`);
@@ -903,16 +918,16 @@ function buildPane(k){
       <div class="altlist" id="f-${k}-alts"></div>
       <div class="copyrow"><button id="adjust-${k}">✂️ Ajustar proporção das imagens</button></div>`);
   }
-  parts.push(`<div class="toggle">
+  parts.push(`<div id="f-${k}-postedrow"><div class="toggle">
       <label class="switch" style="margin:0">
         <input type="checkbox" id="f-${k}-posted" checked /><span class="slider"></span>
       </label>
       <span id="f-${k}-postedlabel">Publicar no ${c.label}</span>
     </div>
-    <div class="hint">Desligado = salvar como rascunho (ph:isPosted false), sem enviar.</div>
+    <div class="hint">Desligado = salvar como rascunho (ph:isPosted false), sem enviar.</div></div>
     <button class="publish" id="f-${k}-go">Publicar</button>
     <div class="confirm" id="f-${k}-confirm">
-      ⚠️ Isso vai publicar <b>AO VIVO</b> no ${c.label}. Tem certeza?
+      <span id="f-${k}-confirmmsg">⚠️ Isso vai publicar <b>AO VIVO</b> no ${c.label}. Tem certeza?</span>
       <div class="cbtns">
         <button class="btn-cancel" id="f-${k}-no">Cancelar</button>
         <button class="btn-confirm" id="f-${k}-yes">Sim, publicar</button>
@@ -934,7 +949,12 @@ function wirePane(k){
   const c = CH[k];
   ["text", "title", "to", "sub", "start", "end", "place"].forEach(f => {
     const el = $(`f-${k}-${f}`);
-    if (el) el.addEventListener("input", () => chUpdate(k));
+    if (el) el.addEventListener("input", () => { if (f === "start") keepDuration(k); chUpdate(k); });
+  });
+  const cancel = $(`f-${k}-editcancel`);
+  if (cancel) cancel.addEventListener("click", () => {
+    stopEdit(k, true);
+    const res = $(`f-${k}-result`); res.className = ""; res.textContent = "";
   });
   const posted = $(`f-${k}-posted`);
   posted.addEventListener("input", () => chUpdate(k));
@@ -1048,8 +1068,20 @@ function chUpdate(k){
     tc.classList.toggle("over", t.length > c.maxTitle);
   }
   const posted = $(`f-${k}-posted`).checked;
+  const ed = EDITING[k];
   $(`f-${k}-postedlabel`).textContent = posted ? `Publicar no ${c.label}` : "Salvar rascunho";
-  $(`f-${k}-go`).textContent = posted ? "Publicar" : "Salvar rascunho";
+  $(`f-${k}-go`).textContent = ed ? "Salvar alterações" : posted ? "Publicar" : "Salvar rascunho";
+  if (c.editable){
+    $(`f-${k}-editbar`).style.display = ed ? "" : "none";
+    $(`f-${k}-postedrow`).style.display = ed ? "none" : "";
+    $(`f-${k}-editmsg`).textContent = !ed ? ""
+      : ed.posted ? `✎ Editando um evento já publicado — salvar altera o evento na ${c.targetLabel.split(" (")[0]} (só os campos que você mudar).`
+                  : "✎ Editando um rascunho — salvar altera só o registro (nada vai pra rede).";
+    $(`f-${k}-confirmmsg`).innerHTML = ed
+      ? `⚠️ Isso vai alterar <b>AO VIVO</b> o evento que já está na ${c.label}. Tem certeza?`
+      : `⚠️ Isso vai publicar <b>AO VIVO</b> no ${c.label}. Tem certeza?`;
+    $(`f-${k}-yes`).textContent = ed ? "Sim, alterar" : "Sim, publicar";
+  }
   if (cur === k) chRender(k);
 }
 
@@ -1072,6 +1104,7 @@ function chValidate(k){
 }
 
 async function chSend(k, confirmFlag){
+  if (EDITING[k]) return chSaveEdit(k, confirmFlag);
   const btn = $(`f-${k}-go`), res = $(`f-${k}-result`);
   btn.disabled = true; res.className = "result"; res.textContent = "Enviando…";
   const fd = new FormData();
@@ -1113,6 +1146,102 @@ async function chSend(k, confirmFlag){
   return false;
 }
 
+// ── editar um anúncio já gravado (hoje: evento da Agenda) ────────────────────
+// O ✎ da lista reabre o anúncio no form do canal; "Salvar alterações" manda o
+// form inteiro pro /api/announcements/update, que compara com o registro e
+// altera no provedor SÓ o que mudou. O que estava no form antes de editar fica
+// guardado (stash) e volta ao salvar/cancelar.
+const EDIT_FIELDS = { title: "title", text: "text", event_start: "start",
+                      event_end: "end", event_location: "place" };   // campo da API → id do input
+const EDIT_LABELS = { title: "título", text: "descrição", event_start: "início",
+                      event_end: "fim", event_location: "local" };
+function readForm(k){
+  const o = { posted: $(`f-${k}-posted`).checked };
+  for (const [f, id] of Object.entries(EDIT_FIELDS)){
+    const el = $(`f-${k}-${id}`); if (el) o[f] = el.value;
+  }
+  return o;
+}
+function writeForm(k, o){
+  for (const [f, id] of Object.entries(EDIT_FIELDS)){
+    const el = $(`f-${k}-${id}`); if (el) el.value = o[f] || "";
+  }
+  $(`f-${k}-posted`).checked = !!o.posted;
+}
+function markEditing(k){
+  document.querySelectorAll(`#f-${k}-recent .ritem`).forEach(el =>
+    el.classList.toggle("editing", !!EDITING[k] && el.dataset.iri === EDITING[k].iri));
+}
+function startEdit(k, a){
+  const stash = EDITING[k] ? EDITING[k].stash : readForm(k);   // trocar de evento mantém o stash original
+  const f = a.fields || {};
+  // o registro guarda "…THH:MM:SS"; o datetime-local trabalha em minutos
+  writeForm(k, { ...f, event_start: (f.event_start || "").slice(0, 16),
+                 event_end: (f.event_end || "").slice(0, 16), posted: a.is_posted });
+  EDITING[k] = { iri: a.iri, posted: a.is_posted, stash, start: $(`f-${k}-start`).value };
+  const res = $(`f-${k}-result`); res.className = ""; res.textContent = "";
+  chUpdate(k); markEditing(k);
+  $(`f-${k}-editbar`).scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+function stopEdit(k, restore){
+  const ed = EDITING[k];
+  if (!ed) return;
+  delete EDITING[k];
+  if (restore) writeForm(k, ed.stash);
+  else $(`f-${k}-posted`).checked = !!ed.stash.posted;   // o toggle era do anúncio em edição
+  chUpdate(k); markEditing(k);
+}
+// Em edição o fim vem preenchido do registro: mover o início leva o fim junto
+// (mantém a duração, como a própria Google Agenda) — senão adiar 1h encurtaria
+// o evento sem ninguém pedir. Conta em UTC só pra aritmética não tropeçar em
+// horário de verão do navegador; os valores seguem hora local "crua".
+function keepDuration(k){
+  const ed = EDITING[k], s = $(`f-${k}-start`), e = $(`f-${k}-end`);
+  if (!ed || !s || !e) return;
+  const was = Date.parse(ed.start + "Z"), now = Date.parse(s.value + "Z"), end = Date.parse(e.value + "Z");
+  if (isNaN(now)) return;                       // digitação pela metade
+  if (!isNaN(was) && !isNaN(end) && was !== now)
+    e.value = new Date(end + (now - was)).toISOString().slice(0, 16);
+  ed.start = s.value;
+}
+async function chSaveEdit(k, confirmFlag){
+  const ed = EDITING[k], btn = $(`f-${k}-go`), res = $(`f-${k}-result`);
+  btn.disabled = true; res.className = "result"; res.textContent = "Salvando…";
+  const fd = new FormData();
+  fd.append("iri", ed.iri);
+  for (const [f, id] of Object.entries(EDIT_FIELDS)){
+    const el = $(`f-${k}-${id}`); if (el) fd.append(f, el.value);
+  }
+  fd.append("confirm", confirmFlag ? "true" : "false");
+  try {
+    const j = await respJson(await fetch("/api/announcements/update", { method: "POST", body: fd }));
+    if (!j.ok){ res.className = "result err"; res.textContent = "Erro: " + j.error; }
+    else {
+      const p = j.result || {}, changed = j.changed || [];
+      let msg;
+      if (!changed.length) msg = "Nada mudou — o anúncio segue como estava.";
+      else {
+        msg = !ed.posted ? "✅ Rascunho alterado"
+            : p.dry_run ? `✅ DRY-RUN (registro alterado; não mexeu no ${CH[k].label})`
+            : "✅ Evento alterado";
+        msg += ` (${changed.map(c => EDIT_LABELS[c] || c).join(", ")}).`
+             + (p.permalink ? " " + p.permalink : "") + "\n";
+        const v = j.validation || {};
+        if (v.ran) msg += v.conforms ? "SHACL: conforme ✔" : "SHACL VIOLAÇÕES:\n- " + v.violations.join("\n- ");
+        if (v.ran && !v.conforms) res.className = "result err";
+      }
+      stopEdit(k, true);
+      if (res.className !== "result err") res.className = "result ok";
+      res.textContent = msg;
+      loadRecent(k);
+      btn.disabled = false;
+      return true;
+    }
+  } catch (e){ res.className = "result err"; res.textContent = "Falha de rede: " + e; }
+  btn.disabled = false;
+  return false;
+}
+
 async function loadRecent(k){
   const host = $(`f-${k}-recent`);
   if (!host) return;
@@ -1133,9 +1262,16 @@ async function loadRecent(k){
         title="apagar (rascunho, ou publicado há menos de 24h)">✕</button>` : "";
     const load = k === "universal" ? `<button class="rload" data-i="${i}"
         title="reabrir este post no editor (texto, imagens e alts)">↺ carregar</button>` : "";
-    return `<div class="ritem">${img}<div class="rtxt">${label}${pill}${link}</div>
-            <div class="rdate">${when}</div>${load}${del}</div>`;
+    // ✎ quando o servidor diz que dá (hoje só a Agenda): rascunho, ou
+    // publicado com o id do evento gravado — sem janela de tempo.
+    const edit = a.editable ? `<button class="redit" data-i="${i}"
+        title="editar (reabre no formulário acima; salvar altera o que já está publicado)">✎ editar</button>` : "";
+    const editing = EDITING[k] && EDITING[k].iri === a.iri ? " editing" : "";
+    return `<div class="ritem${editing}" data-iri="${escapeHtml(a.iri)}">${img}<div class="rtxt">${label}${pill}${link}</div>
+            <div class="rdate">${when}</div>${load}${edit}${del}</div>`;
   }).join("");
+  host.querySelectorAll(".redit").forEach(b => b.addEventListener("click", () =>
+    startEdit(k, items[+b.dataset.i])));
   host.querySelectorAll(".rload").forEach(b => b.addEventListener("click", () =>
     loadUniversal(items[+b.dataset.i])));
   host.querySelectorAll(".rdel").forEach(b => b.addEventListener("click", async () => {
@@ -1148,6 +1284,7 @@ async function loadRecent(k){
     const fd = new FormData(); fd.append("iri", b.dataset.iri);
     const j = await respJson(await fetch("/api/announcements/delete", { method: "POST", body: fd }));
     if (j.ok && UNI_SAVED && UNI_SAVED.iri === b.dataset.iri) UNI_SAVED = null;   // matriz apagada: não reusar
+    if (j.ok && EDITING[k] && EDITING[k].iri === b.dataset.iri) stopEdit(k, true);  // apagou o que estava em edição
     const res = $(`f-${k}-result`);
     if (res){
       res.className = "result " + (j.ok ? "ok" : "err");
@@ -1196,6 +1333,7 @@ async function copyAcross(from){
       render();
     } else {
       const c = CH[k];
+      stopEdit(k, false);   // idem derivar: copiar por cima encerra a edição
       $(`f-${k}-text`).value = text.slice(0, c.maxText);
       if (c.hasTitle) $(`f-${k}-title`).value = firstLine.slice(0, c.maxTitle);
       if (c.maxImages > 0 && !c.video && srcFiles.length){  // imagem não vira vídeo
@@ -1222,7 +1360,8 @@ function chRender(k){
   const host = $("chPreview");
   const text = $(`f-${k}-text`) ? $(`f-${k}-text`).value : "";
   const posted = $(`f-${k}-posted`) ? $(`f-${k}-posted`).checked : true;
-  const pill = posted ? "" : '<span class="draftpill">rascunho</span>';
+  const pill = EDITING[k] ? '<span class="draftpill">editando</span>'
+             : posted ? "" : '<span class="draftpill">rascunho</span>';
   const u = ST[k] ? ST[k].urls : [];
   const now = new Date().toLocaleTimeString("pt-BR", {hour:"2-digit", minute:"2-digit"});
   let html = "";
@@ -1319,7 +1458,7 @@ function chRender(k){
     const endTime = end ? new Date(end).toLocaleTimeString("pt-BR", {hour:"2-digit", minute:"2-digit"})
                         : (start ? "(+3h)" : "");
     const day = start ? new Date(start) : null;
-    html = `<div class="pv"><div class="pbody" style="padding:14px">
+    html = `<div class="pv"><div class="pbody" style="padding:14px;white-space:normal">
       <div style="display:flex;gap:12px;align-items:flex-start">
         <div style="text-align:center;min-width:52px;border:1px solid var(--line);border-radius:8px;overflow:hidden">
           <div style="background:#1a73e8;color:#fff;font-size:11px;padding:2px 6px">

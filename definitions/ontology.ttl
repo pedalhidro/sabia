@@ -122,7 +122,7 @@ ph:EmailMessage a rdfs:Class ;
 ph:CalendarEvent a rdfs:Class ;
     rdfs:subClassOf ph:TourAnnouncement ;
     rdfs:label "Evento de agenda"@pt ;
-    rdfs:comment "Anúncio de passeio publicado como evento na Google Agenda do grupo (a mesma que calendario.pedalhidrografi.co exibe ao vivo). Além do título e da descrição, guarda início/fim (schema:startDate/endDate, hora local — o fuso fica na agenda) e o local de encontro (schema:location). Sem mídia: agenda não leva imagem."@pt .
+    rdfs:comment "Anúncio de passeio publicado como evento na Google Agenda do grupo (a mesma que calendario.pedalhidrografi.co exibe ao vivo). Além do título e da descrição, guarda início/fim (schema:startDate/endDate, hora local — o fuso fica na agenda) e o local de encontro (schema:location). Sem mídia: agenda não leva imagem. A app pode EDITAR o evento depois de publicado (título, descrição, horário, local) — dcterms:date segue sendo a publicação e dcterms:modified marca a última alteração."@pt .
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Especificações de mídia por canal (anotações nas shapes)
