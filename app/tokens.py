@@ -133,7 +133,7 @@ def refresh_ig_token() -> dict:
             return {"ok": True, "refreshed": False,
                     "reason": "token com menos de 24h — nada a fazer"}
         hint = (" Token expirado não renova: refaça o login do Instagram, "
-                "atualize o .env e rode ./deploy.sh."
+                "atualize o .env e rode RESET_IG_TOKEN=1 ./deploy.sh."
                 if "expire" in msg.lower() or "session" in msg.lower() else "")
         return {"ok": False, "refreshed": False, "error": f"refresh recusado: {msg}{hint}"}
     except urllib.error.URLError as exc:

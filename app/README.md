@@ -141,6 +141,7 @@ sobe os tokens do `.env` pro Secret Manager, e faz o deploy:
 ```bash
 ./deploy.sh
 # overrides: REGION=us-central1 BUCKET=meu-bucket IG_USER_ID=<id> SEED_DATA=1 ./deploy.sh
+# trocar o token de publicação no ar pelo do .env: RESET_IG_TOKEN=1 ./deploy.sh
 ```
 
 O que ele faz:
@@ -171,8 +172,11 @@ chama o `refresh_access_token`, troca o token em memória e grava uma versão
 nova no secret `ig-access-token` (local: no `.env`). O `deploy.sh` cria um job
 do **Cloud Scheduler** (`ig-token-refresh`, toda segunda 09:00 SP) que chama a
 rota, então o token só morre se ficar >60 dias sem renovar (serviço fora do ar)
-ou se a conta trocar de senha/revogar o app — aí é refazer o login uma vez e
-`./deploy.sh`. A resposta da rota nunca inclui o token, só metadados; ela também
+ou se a conta trocar de senha/revogar o app — aí é refazer o login uma vez, pôr
+o token novo no `.env` e rodar `RESET_IG_TOKEN=1 ./deploy.sh`. Sem essa variável
+o `deploy.sh` **não mexe** num `ig-access-token` que já está no ar: a cópia do
+`.env` não acompanha as renovações e trocaria o token vivo por um velho.
+A resposta da rota nunca inclui o token, só metadados; ela também
 reporta os dias restantes de **acesso a dados** do `IG_MANAGE_TOKEN` (esse
 relógio, ~90 dias, só renova com login manual: `scripts/refresh_manage_token.py`).
 

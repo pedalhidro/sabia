@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Deploy the Instagram composer to Cloud Run, with images + data_manual.ttl in GCS.
-# Idempotent: safe to re-run. Reads IG tokens from .env into Secret Manager.
+# Idempotent: safe to re-run. Reads tokens from .env into Secret Manager — except
+# IG_ACCESS_TOKEN once it is live: the app renews that one itself (see below).
 #
 #   ./deploy.sh
 # Override any var:  REGION=us-central1 BUCKET=my-bucket ./deploy.sh
@@ -13,6 +14,7 @@ SERVICE="${SERVICE:-ph-composer}"
 BUCKET="${BUCKET:-${PROJECT}-composer}"          # globally-unique GCS bucket
 IG_USER_ID="${IG_USER_ID:-me}"
 SEED_DATA="${SEED_DATA:-0}"                       # 1 = upload local data_manual.ttl once
+RESET_IG_TOKEN="${RESET_IG_TOKEN:-0}"             # 1 = replace the live IG_ACCESS_TOKEN with .env's
 APP_PASSWORD="${APP_PASSWORD:-}"                  # empty = OPEN app (no password gate)
 
 echo ">> project=$PROJECT region=$REGION service=$SERVICE bucket=$BUCKET"
@@ -59,7 +61,23 @@ GCAL_CALENDAR_ID GCAL_TIMEZONE"
 secret_name() { echo "$1" | tr '[:upper:]_' '[:lower:]-'; }
 
 echo ">> syncing secrets from .env..."
-upsert_secret ig-access-token "$(get_env IG_ACCESS_TOKEN)"
+# ig-access-token: a app renova toda semana e grava a versão nova SÓ no Secret
+# Manager, então a cópia do .env envelhece. Subir o .env aqui trocaria o token
+# vivo por um velho — talvez já expirado. O .env só vale na 1ª vez (secret sem
+# versão ativa) ou depois de refazer o login: RESET_IG_TOKEN=1 ./deploy.sh
+# Sem conseguir consultar (rede, permissão) ele PARA, em vez de arriscar a troca.
+if ! IG_TOKEN_STATE="$(gcloud secrets versions describe latest --secret=ig-access-token \
+    --format='value(state)' 2>&1)"; then
+  case "$IG_TOKEN_STATE" in
+    *NOT_FOUND*) IG_TOKEN_STATE="" ;;
+    *) echo "ERROR: could not check the live ig-access-token: $IG_TOKEN_STATE" >&2; exit 1 ;;
+  esac
+fi
+if [ "$RESET_IG_TOKEN" != "1" ] && grep -qx ENABLED <<<"$IG_TOKEN_STATE"; then
+  echo "   - ig-access-token: kept (renewed by the app; RESET_IG_TOKEN=1 to replace)"
+else
+  upsert_secret ig-access-token "$(get_env IG_ACCESS_TOKEN)"
+fi
 upsert_secret ig-manage-token "$(get_env IG_MANAGE_TOKEN)"
 for v in $CHANNEL_SECRET_VARS; do
   upsert_secret "$(secret_name "$v")" "$(get_env "$v")"
