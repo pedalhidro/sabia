@@ -49,12 +49,20 @@ def _get_json(url: str, *, method: str = "GET", headers: dict | None = None,
         return json.load(resp)
 
 
-def _http_error_message(exc: urllib.error.HTTPError) -> str:
+def _http_error(exc: urllib.error.HTTPError) -> tuple[str, int | None]:
+    """(mensagem, code) do erro do Graph. O corpo só pode ser lido UMA vez."""
+    raw = exc.read().decode("utf-8", "replace")
     try:
-        err = json.load(exc)
-        return err.get("error", {}).get("message") or json.dumps(err, ensure_ascii=False)[:200]
+        err = json.loads(raw)
+        detail = err.get("error", {})
+        return (detail.get("message") or json.dumps(err, ensure_ascii=False)[:200],
+                detail.get("code"))
     except Exception:
-        return exc.read().decode("utf-8", "replace")[:200]
+        return raw[:200], None
+
+
+def _http_error_message(exc: urllib.error.HTTPError) -> str:
+    return _http_error(exc)[0]
 
 
 # ── persistência ──────────────────────────────────────────────────────────────
@@ -162,9 +170,18 @@ def manage_token_status() -> dict:
     try:
         dbg = _get_json(f"{FB_HOST}/debug_token?" + urllib.parse.urlencode(
             {"input_token": token, "access_token": token}))
-    except (urllib.error.HTTPError, urllib.error.URLError) as exc:
-        msg = _http_error_message(exc) if isinstance(exc, urllib.error.HTTPError) else str(exc)
-        return {"configured": True, "error": msg[:200]}
+    except urllib.error.HTTPError as exc:
+        msg, code = _http_error(exc)
+        out = {"configured": True, "error": msg[:200]}
+        # Token morto (senha trocada, revogado, expirado): como ele mesmo assina
+        # a consulta, o Graph não responde is_valid=false — RECUSA com code 190.
+        # Sem valid=False aqui o aviso da UI nunca aparecia. Qualquer outro erro
+        # não prova nada sobre o token: a validade fica de fora (desconhecida).
+        if code == 190:
+            out["valid"] = False
+        return out
+    except urllib.error.URLError as exc:
+        return {"configured": True, "error": str(exc)[:200]}
     data = dbg.get("data", {})
     out = {"configured": True, "valid": bool(data.get("is_valid"))}
     dae = data.get("data_access_expires_at") or 0

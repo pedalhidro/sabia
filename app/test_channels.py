@@ -22,6 +22,7 @@ import json
 import os
 import sys
 import tempfile
+import urllib.error
 import urllib.parse
 from pathlib import Path
 
@@ -410,6 +411,40 @@ check("/api/config expõe o relógio pro aviso da UI",
       and cfg["manage_token"].get("data_access_days_left", 0) > 0
       and cfg["manage_token"].get("data_access_expires_on", "").count("-") == 2,
       json.dumps(cfg.get("manage_token", {})))
+
+# Token de APAGAR morto: o debug_token não devolve is_valid=false, RECUSA a
+# chamada (HTTP 400, code 190) — foi assim que o aviso da UI ficou mudo em
+# dez/2026. Já um erro passageiro não prova nada sobre o token.
+def _debug_token_falha(status, err):
+    def fake(req, *a, **kw):
+        url = req if isinstance(req, str) else req.full_url
+        if "debug_token" in url:
+            raise urllib.error.HTTPError(url, status, "erro", {},
+                                         io.BytesIO(json.dumps({"error": err}).encode()))
+        return fake_urlopen(req, *a, **kw)
+    return fake
+
+
+def _manage_com(fake):
+    tokens_mod._manage_status_cache = None    # senão vem o resultado de 6h atrás
+    channels.urllib.request.urlopen = fake
+    try:
+        return client.get("/api/config").json().get("manage_token", {})
+    finally:
+        channels.urllib.request.urlopen = fake_urlopen
+        tokens_mod._manage_status_cache = None
+
+
+mt = _manage_com(_debug_token_falha(400, {
+    "message": "Error validating access token: The session has been invalidated",
+    "code": 190, "error_subcode": 460}))
+check("manage morto (code 190) → valid=false, o aviso da UI aparece",
+      mt.get("configured") and mt.get("valid") is False and "invalidated" in mt.get("error", ""),
+      json.dumps(mt))
+mt = _manage_com(_debug_token_falha(500, {"message": "Please retry", "code": 2}))
+check("erro passageiro do Graph → validade desconhecida, sem alarme falso",
+      mt.get("configured") and "valid" not in mt and mt.get("error") == "Please retry",
+      json.dumps(mt))
 
 print("\n8) apagar anúncios: janela de 24h, des-envio no provedor, rascunhos")
 from datetime import datetime, timezone  # noqa: E402
