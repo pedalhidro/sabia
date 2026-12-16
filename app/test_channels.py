@@ -110,6 +110,12 @@ def fake_urlopen(req, *a, **kw):
     if "debug_token" in url:
         return _json({"data": {"is_valid": True,
                                "data_access_expires_at": 9_000_000_000}})
+    # Saúde do IG_MANAGE_TOKEN: lista a mídia (token IG…) e lê a mais recente (EAA…).
+    if method == "GET" and "graph.instagram.com" in url and "/me/media?" in url:
+        return _json({"data": [{"id": "LATEST"}]})
+    if method == "GET" and "graph.facebook.com" in url and "/LATEST?" in url:
+        assert "access_token=EAAfake" in url, url
+        return _json({"id": "LATEST"})
     # Graph API do Instagram (Reel): container REELS → status → publish → permalink
     if "graph.instagram.com" in url or "graph.facebook.com" in url:
         node = url.split("/v21.0/", 1)[1].partition("?")[0]
@@ -415,12 +421,23 @@ check("/api/config expõe o relógio pro aviso da UI",
 # Token de APAGAR morto: o debug_token não devolve is_valid=false, RECUSA a
 # chamada (HTTP 400, code 190) — foi assim que o aviso da UI ficou mudo em
 # dez/2026. Já um erro passageiro não prova nada sobre o token.
-def _debug_token_falha(status, err):
+def _falha_em(trecho, status, err):
     def fake(req, *a, **kw):
         url = req if isinstance(req, str) else req.full_url
-        if "debug_token" in url:
+        if trecho in url:
             raise urllib.error.HTTPError(url, status, "erro", {},
                                          io.BytesIO(json.dumps({"error": err}).encode()))
+        return fake_urlopen(req, *a, **kw)
+    return fake
+
+
+def _responde_em(trecho, resposta):
+    def fake(req, *a, **kw):
+        url = req if isinstance(req, str) else req.full_url
+        if trecho in url:
+            if isinstance(resposta, Exception):
+                raise resposta
+            return _json(resposta)
         return fake_urlopen(req, *a, **kw)
     return fake
 
@@ -435,16 +452,43 @@ def _manage_com(fake):
         tokens_mod._manage_status_cache = None
 
 
-mt = _manage_com(_debug_token_falha(400, {
+mt = _manage_com(_falha_em("debug_token", 400, {
     "message": "Error validating access token: The session has been invalidated",
     "code": 190, "error_subcode": 460}))
 check("manage morto (code 190) → valid=false, o aviso da UI aparece",
       mt.get("configured") and mt.get("valid") is False and "invalidated" in mt.get("error", ""),
       json.dumps(mt))
-mt = _manage_com(_debug_token_falha(500, {"message": "Please retry", "code": 2}))
+mt = _manage_com(_falha_em("debug_token", 500, {"message": "Please retry", "code": 2}))
 check("erro passageiro do Graph → validade desconhecida, sem alarme falso",
       mt.get("configured") and "valid" not in mt and mt.get("error") == "Please retry",
       json.dumps(mt))
+
+# Token vivo ≠ token que enxerga os posts: a UI avisa em sees_media=false. A data
+# de acesso a dados vencida, sozinha, NÃO é alarme (o token seguia lendo a mídia).
+mt = _manage_com(_responde_em("debug_token", {
+    "data": {"is_valid": True, "data_access_expires_at": 1_000_000_000}}))
+check("data de acesso a dados vencida, mas lê a mídia → saudável",
+      mt.get("valid") is True and mt.get("sees_media") is True
+      and mt.get("data_access_days_left") == 0 and "error" not in mt and "hint" not in mt,
+      json.dumps(mt))
+for code in (10, 100, 190, 200):
+    mt = _manage_com(_falha_em("/LATEST?", 400, {"message": "no access", "code": code}))
+    check(f"leitura da mídia recusada (code {code}) → sees_media=false",
+          mt.get("valid") is True and mt.get("sees_media") is False
+          and mt.get("error") == "no access", json.dumps(mt))
+mt = _manage_com(_responde_em("/LATEST?", {}))
+check("leitura da mídia volta vazia → sees_media=false", mt.get("sees_media") is False, json.dumps(mt))
+for nome, fake in (
+        ("limite de uso", _falha_em("/LATEST?", 400, {"message": "rate limit", "code": 4})),
+        ("timeout na leitura", _responde_em("/LATEST?", TimeoutError("timed out"))),
+        ("token de publicar com problema", _falha_em("/me/media?", 400, {"message": "x", "code": 190})),
+        ("conta sem mídia", _responde_em("/me/media?", {"data": []}))):
+    mt = _manage_com(fake)
+    check(f"{nome} → não dá pra saber, sem alarme falso",
+          mt.get("valid") is True and "sees_media" not in mt, json.dumps(mt))
+mt = _manage_com(_responde_em("debug_token", TimeoutError("timed out")))
+check("timeout no debug_token → a página abre mesmo assim, sem alarme",
+      mt.get("configured") and "valid" not in mt and "sees_media" not in mt, json.dumps(mt))
 
 print("\n8) apagar anúncios: janela de 24h, des-envio no provedor, rascunhos")
 from datetime import datetime, timezone  # noqa: E402

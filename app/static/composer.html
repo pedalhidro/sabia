@@ -196,8 +196,8 @@
 <body>
 <div class="page">
   <h1>Novo anúncio do Pedal Hidrográfico 📣</h1>
-  <!-- Aviso do relógio do IG_MANAGE_TOKEN (apagar) — preenchido no bootstrap
-       quando o acesso a dados estiver a ≤21 dias de expirar (renovação manual). -->
+  <!-- Aviso do IG_MANAGE_TOKEN (apagar) — preenchido no bootstrap quando o token
+       morreu ou não enxerga mais os posts (renovação manual). -->
   <div id="tokenWarn" style="display:none;background:#fff7ed;border:1px solid #fdba74;
        color:#9a3412;border-radius:8px;padding:10px 12px;margin:0 0 12px;font-size:14px"></div>
   <div class="intro">
@@ -2231,16 +2231,15 @@ fetch("/api/config").then(r=>r.json()).then(c=>{
   if(c.ig_user && !/^\d+$/.test(c.ig_user)){ $("confirmAcct").textContent = c.ig_user; $("acct").textContent = c.ig_user; }
   if(DRY){ const h=document.createElement("div"); h.className="hint";
     h.textContent="Modo DRY-RUN: não publica em canal nenhum (ideal pra testar local)."; $("go").after(h); }
-  // Relógio do token de APAGAR: aviso só quando importa (inválido ou ≤21 dias).
+  // Token de APAGAR: avisa só com prova de que o ✕ vai falhar — ausente (não deu
+  // pra saber) não é false. A data de acesso a dados NÃO conta (ver tokens.py).
   const mt = c.manage_token || {};
-  if (mt.configured && (mt.valid === false || (mt.data_access_days_left ?? 99) <= 21)){
+  if (mt.configured && (mt.valid === false || mt.sees_media === false)){
     $("tokenWarn").style.display = "block";
-    $("tokenWarn").textContent = mt.valid === false
-      ? "⚠️ O token de APAGAR (IG_MANAGE_TOKEN) está inválido — o ✕ da grade vai falhar. " +
-        "Rode: python scripts/refresh_manage_token.py e depois ./deploy.sh."
-      : `⚠️ O acesso a dados do token de APAGAR (IG_MANAGE_TOKEN) expira em ` +
-        `${mt.data_access_days_left} dia(s)${mt.data_access_expires_on ? ` (${mt.data_access_expires_on})` : ""} — ` +
-        "rode python scripts/refresh_manage_token.py e ./deploy.sh antes disso.";
+    $("tokenWarn").textContent = "⚠️ O token de APAGAR (IG_MANAGE_TOKEN) " +
+      (mt.valid === false ? "está inválido" : "não enxerga mais os posts do Instagram") +
+      " — o ✕ da grade vai falhar. Rode: python scripts/refresh_manage_token.py e depois ./deploy.sh." +
+      (mt.valid !== false && mt.error ? ` (Resposta da Meta: ${mt.error})` : "");
   }
   // O seletor aceita QUALQUER imagem (PNG, WEBP…): o imgAppend reencoda JPEG
   // o que o canal não publica — restringir o accept só atrapalhava o browse.

@@ -177,8 +177,8 @@ o token novo no `.env` e rodar `RESET_IG_TOKEN=1 ./deploy.sh`. Sem essa variáve
 o `deploy.sh` **não mexe** num `ig-access-token` que já está no ar: a cópia do
 `.env` não acompanha as renovações e trocaria o token vivo por um velho.
 A resposta da rota nunca inclui o token, só metadados; ela também
-reporta os dias restantes de **acesso a dados** do `IG_MANAGE_TOKEN` (esse
-relógio, ~90 dias, só renova com login manual: `scripts/refresh_manage_token.py`).
+confere o `IG_MANAGE_TOKEN`: se está vivo e se ainda enxerga o post mais recente.
+Esse só renova com login manual (`scripts/refresh_manage_token.py`).
 
 **Publicar e apagar usam tokens e hosts diferentes** — dá pra publicar
 perfeitamente e mesmo assim nunca conseguir apagar:
@@ -199,9 +199,12 @@ independentes**:
 
 - `expires_at = 0` — **não expira**. Só cai se a senha da admin mudar, se as
   permissões forem revogadas ou o app removido.
-- `data_access_expires_at` — **90 dias** desde a última atividade da pessoa.
-  O token continua *válido*, mas as chamadas param de devolver dados até
-  reautorizar. É o próximo jeito de isso quebrar; o `check_tokens.py` avisa.
+- `data_access_expires_at` — **90 dias** desde a última autorização da pessoa.
+  Pela documentação, depois disso o token continua *válido*, mas as chamadas
+  param de devolver dados até reautorizar. Na prática, em dez/2026 ele lia a
+  mídia normalmente 70 dias depois da data, e um login novo não a moveu. Por
+  isso a UI ignora a data e avisa só quando o token morre ou deixa de enxergar
+  o post mais recente.
 
 Um token pego direto no Graph API Explorer é **curto (~1h)** — não use.
 

@@ -125,16 +125,16 @@ def check_delete() -> bool:
         else:
             ok(msg)
 
-    # Segundo relógio, independente do primeiro: mesmo um token que "não expira"
-    # para de DEVOLVER DADOS 90 dias após a última atividade da pessoa. O token
-    # segue válido — as chamadas é que voltam vazias/erro até reautorizar.
+    # Segundo relógio, independente do primeiro: pela documentação, mesmo um
+    # token que "não expira" para de DEVOLVER DADOS 90 dias após a última
+    # autorização. Só informativo: em dez/2026 ele lia a mídia 70 dias depois da
+    # data, e um login novo não a moveu. Quem decide é o teste de leitura abaixo.
     dae = data.get("data_access_expires_at") or 0
     if dae:
         quando = datetime.fromtimestamp(dae, timezone.utc)
         dias = (quando - datetime.now(timezone.utc)).days
-        msg = f"acesso a dados expira em {quando:%Y-%m-%d} ({dias}d)"
-        (warn if dias < 14 else ok)(
-            f"{msg}{' — reautorize: python scripts/refresh_manage_token.py' if dias < 14 else ''}")
+        ok(f"acesso a dados: a Meta marca {quando:%Y-%m-%d} ({dias}d) — "
+           "só informativo, vale o teste de leitura abaixo")
 
     # Necessário pro DELETE: o token do Facebook precisa ENXERGAR nossa mídia.
     media = get(IG_HOST, "me/media", fields="id", limit=1, access_token=Config.IG_ACCESS_TOKEN)

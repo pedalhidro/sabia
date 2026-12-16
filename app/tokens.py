@@ -16,9 +16,9 @@ Cloud Scheduler (job ig-token-refresh — ver deploy.sh). Renovar toda semana é
 inócuo: cada renovação emite um token de 60 dias.
 
 O IG_MANAGE_TOKEN (EAA…, token de página) NÃO passa por aqui: ele não expira,
-mas o ACESSO A DADOS dele expira (~90 dias) e só renova com login manual
-(scripts/refresh_manage_token.py). manage_token_status() apenas reporta esse
-relógio, pra rota dar visibilidade.
+mas morre se a senha mudar ou o acesso for revogado, e aí só com login manual
+(scripts/refresh_manage_token.py). manage_token_status() confere se ele está
+vivo E se ainda enxerga a nossa mídia, pra UI avisar antes do ✕ falhar.
 
 Nenhuma função devolve o valor de token — as respostas são só metadados.
 """
@@ -36,16 +36,16 @@ from pathlib import Path
 from time import time
 
 from config import Config
-from instagram import FB_HOST
+from instagram import FB_HOST, IG_HOST
 
 REFRESH_URL = "https://graph.instagram.com/refresh_access_token"
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 
 
 def _get_json(url: str, *, method: str = "GET", headers: dict | None = None,
-              data: bytes | None = None) -> dict:
+              data: bytes | None = None, timeout: float | None = None) -> dict:
     req = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.load(resp)
 
 
@@ -161,15 +161,57 @@ def refresh_ig_token() -> dict:
     return out
 
 
+# A página espera o /api/config pra montar as abas: a consulta de status não
+# pode travar junto com o Graph.
+_STATUS_TIMEOUT = 10
+
+
+def _refuses_access(code: int | None) -> bool:
+    """O code do Graph diz que ESTE token não alcança a mídia? 10 e 200–299 =
+    permissão, 100 = objeto invisível/inexistente, 190 = token morto, 803 = id
+    desconhecido. O resto (limite de uso, instabilidade) não prova nada."""
+    return code in (10, 100, 190, 803) or (code is not None and 200 <= code <= 299)
+
+
+def _sees_latest_media(token: str) -> tuple[bool | None, str]:
+    """(enxerga?, erro): o token lê o post mais recente? É o que o DELETE exige.
+    None = não deu pra saber (conta sem mídia, rede, limite de uso…)."""
+    if not Config.IG_ACCESS_TOKEN:
+        return None, ""
+    try:
+        media = _get_json(f"{IG_HOST}/me/media?" + urllib.parse.urlencode(
+            {"fields": "id", "limit": 1, "access_token": Config.IG_ACCESS_TOKEN}),
+            timeout=_STATUS_TIMEOUT)
+        latest = (media.get("data") or [{}])[0].get("id")
+    except (OSError, ValueError):      # URLError/HTTPError/timeout são OSError
+        return None, ""                # problema do token de PUBLICAR, não deste
+    if not latest:
+        return None, ""
+    try:
+        got = _get_json(f"{FB_HOST}/{latest}?" + urllib.parse.urlencode(
+            {"fields": "id", "access_token": token}), timeout=_STATUS_TIMEOUT)
+    except urllib.error.HTTPError as exc:
+        msg, code = _http_error(exc)
+        return (False if _refuses_access(code) else None), msg[:200]
+    except (OSError, ValueError) as exc:
+        return None, str(exc)[:200]
+    return (True, "") if got.get("id") else (False, "o Graph não devolveu a mídia")
+
+
 def manage_token_status() -> dict:
-    """Relógio do IG_MANAGE_TOKEN (só leitura): validade e os dias que restam
-    de ACESSO A DADOS — o que expira primeiro e só renova com login manual."""
+    """Saúde do IG_MANAGE_TOKEN (só leitura): está vivo (`valid`) e enxerga a
+    nossa mídia (`sees_media`)? Cada campo só aparece quando há resposta — a UI
+    avisa em `false`, nunca em "não deu pra saber".
+
+    A data de ACESSO A DADOS vai junto só como informação, NÃO como alarme: em
+    dez/2026 o token lia a mídia normalmente 70 dias depois dela, e um login
+    novo não a moveu. O que vale é o teste de leitura."""
     token = Config.IG_MANAGE_TOKEN
     if not token:
         return {"configured": False}
     try:
         dbg = _get_json(f"{FB_HOST}/debug_token?" + urllib.parse.urlencode(
-            {"input_token": token, "access_token": token}))
+            {"input_token": token, "access_token": token}), timeout=_STATUS_TIMEOUT)
     except urllib.error.HTTPError as exc:
         msg, code = _http_error(exc)
         out = {"configured": True, "error": msg[:200]}
@@ -180,7 +222,7 @@ def manage_token_status() -> dict:
         if code == 190:
             out["valid"] = False
         return out
-    except urllib.error.URLError as exc:
+    except OSError as exc:             # URLError e timeout
         return {"configured": True, "error": str(exc)[:200]}
     data = dbg.get("data", {})
     out = {"configured": True, "valid": bool(data.get("is_valid"))}
@@ -189,8 +231,12 @@ def manage_token_status() -> dict:
         out["data_access_days_left"] = max(0, int((dae - time()) // 86400))
         out["data_access_expires_on"] = datetime.fromtimestamp(
             dae, timezone.utc).strftime("%Y-%m-%d")
-        if out["data_access_days_left"] < 14:
-            out["hint"] = "reautorize: python scripts/refresh_manage_token.py"
+    if out["valid"]:
+        sees, err = _sees_latest_media(token)
+        if sees is not None:
+            out["sees_media"] = sees
+        if err:
+            out["error"] = err
     return out
 
 

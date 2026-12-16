@@ -79,8 +79,8 @@ def get_config() -> dict:
             "channels": Config.channels_status(),
             # espec. de mídia por canal, lida das shapes (fonte da verdade)
             "media": ttl_store.media_specs(),
-            # relógio do token de APAGAR (cacheado 6h) — a UI avisa quando o
-            # acesso a dados estiver perto de expirar (renovação é manual).
+            # saúde do token de APAGAR (cacheada 6h) — a UI avisa quando ele
+            # morreu ou não enxerga mais os posts (renovação é manual).
             "manage_token": tokens.manage_token_status_cached(),
             # sugestão de alt-text por IA — a UI só mostra o ✨ se houver chave
             "alt_ai": bool(Config.ANTHROPIC_API_KEY)}
@@ -89,7 +89,7 @@ def get_config() -> dict:
 @app.post("/api/token-refresh")
 def token_refresh() -> JSONResponse:
     """Renova o IG_ACCESS_TOKEN (60 dias, renovável enquanto válido) e reporta
-    o relógio do IG_MANAGE_TOKEN. O Cloud Scheduler chama toda semana (job
+    a saúde do IG_MANAGE_TOKEN. O Cloud Scheduler chama toda semana (job
     ig-token-refresh, ver deploy.sh) — assim o token nunca chega perto de
     expirar. A resposta traz só metadados, nunca valores de token."""
     result = tokens.refresh_ig_token()
