@@ -336,6 +336,7 @@
   </div>
 </div>
 
+<script src="/static/atencao.js?v=f222d88e"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const MAX = 2150;
@@ -819,6 +820,40 @@ function askPostAll(){
   $("f-universal-targets").textContent = targets.map(chName).join(", ");
   $("f-universal-confirm").classList.add("show");
 }
+// ── Contagem de uso (totais por dia, sem identificar ninguém) ──
+// atencao.js é cópia de pedalhidro/atencao (client/atencao.js): mudar lá e copiar.
+// COMPOSE: do primeiro texto/imagem (ou da arte que chega do amora) até confirmar a
+// publicação, ou 3 min parado. POST_*: do confirmar até a rede responder; só o post
+// que saiu de verdade conta como um (postou). Reddit e e-mail não entram.
+const USO_REDE = { instagram: "POST_INSTAGRAM", reel: "POST_INSTAGRAM", whatsapp: "POST_WHATSAPP",
+                   telegram: "POST_TELEGRAM", mastodon: "POST_MASTODON", gcal: "POST_GCAL" };
+let usoEnvio = null, usoConta = null;
+async function enviando(k, envia){
+  if (!DRY) usoEnvio = USO_REDE[k] || null;
+  try { return await envia(); } finally { usoEnvio = null; }
+}
+function postou(k){ if (usoConta && USO_REDE[k]) usoConta.done(USO_REDE[k]); }
+function usoComeca(){
+  if (!window.Atencao || usoConta) return;
+  const conteudo = () => [UNI, ...Object.values(ST)].map(c => c.files.length).join() + "|" + files.length + "|"
+    + [...document.querySelectorAll("textarea, input:not([type=checkbox]):not([type=file]):not([type=range])")]
+        .map(el => el.value).filter(Boolean).join("\n");
+  let antes = conteudo(), compondo = false;
+  usoConta = Atencao.start({
+    site: "SABIA", hosts: ["sabia.pedalhidrografi.co"],
+    idle: { COMPOSE: 180, POST_INSTAGRAM: null, POST_WHATSAPP: null, POST_TELEGRAM: null,
+            POST_MASTODON: null, POST_GCAL: null },
+    manual: ["POST_INSTAGRAM", "POST_WHATSAPP", "POST_TELEGRAM", "POST_MASTODON", "POST_GCAL"],
+    activity(parado){
+      const agora = conteudo(), mudou = agora !== antes;
+      antes = agora;
+      if (usoEnvio){ compondo = false; return usoEnvio; }
+      if (mudou) compondo = true;
+      else if (parado > 180) compondo = false;
+      return compondo ? "COMPOSE" : "BROWSE";
+    },
+  });
+}
 async function postAll(){
   const res = $("f-universal-result"), all = $("f-universal-all");
   all.disabled = true;
@@ -833,11 +868,11 @@ async function postAll(){
         $("is_posted").checked = true; render();
         if (!files.length) why = "sem imagem (o Instagram exige)";
         else if (!validateForm()) why = $("result").textContent;
-        else { ok = await sendPublish(true); why = $("result").textContent; }
+        else { ok = await enviando(k, () => sendPublish(true)); why = $("result").textContent; }
       } else {
         $(`f-${k}-posted`).checked = true; chUpdate(k);
         if (!chValidate(k)) why = $(`f-${k}-result`).textContent;
-        else { ok = await chSend(k, true); why = $(`f-${k}-result`).textContent; }
+        else { ok = await enviando(k, () => chSend(k, true)); why = $(`f-${k}-result`).textContent; }
       }
       const first = (why || "").split("\n")[0];
       const warned = ok && first.startsWith("⚠️");
@@ -962,7 +997,7 @@ function wirePane(k){
   });
   $(`f-${k}-no`).addEventListener("click", () => $(`f-${k}-confirm`).classList.remove("show"));
   $(`f-${k}-yes`).addEventListener("click", () => {
-    $(`f-${k}-confirm`).classList.remove("show"); chSend(k, true);
+    $(`f-${k}-confirm`).classList.remove("show"); enviando(k, () => chSend(k, true));
   });
 }
 
@@ -1098,6 +1133,7 @@ async function chSend(k, confirmFlag){
     if (!j.ok){ res.className = "result err"; res.textContent = "Erro: " + j.error; }
     else {
       const p = j.result || {};
+      if (p.id && !p.dry_run) postou(k);
       let msg = p.dry_run ? `✅ DRY-RUN (não enviou pro ${CH[k].label}). `
               : p.id ? `✅ Publicado!${p.permalink ? " " + p.permalink : ""}\n` : "✅ Rascunho salvo.\n";
       const v = j.validation || {};
@@ -2114,6 +2150,7 @@ async function sendPublish(confirm){
     if(!j.ok){ res.className="result err"; res.textContent="Erro: " + j.error; }
     else {
       const ig = j.instagram || {};
+      if (ig.id && !ig.dry_run) postou("instagram");
       let msg = ig.dry_run ? "✅ DRY-RUN (não postou no Instagram). " :
                 ig.id ? `✅ Publicado! ${ig.permalink}\n` : "✅ Rascunho salvo.\n";
       if (j.warning) msg = "⚠️ " + j.warning + "\n" + msg;
@@ -2136,7 +2173,7 @@ $("go").addEventListener("click", () => {
   else { sendPublish(false); }                        // dry-run / draft: go straight
 });
 $("confirmNo").addEventListener("click", () => $("confirmBar").classList.remove("show"));
-$("confirmYes").addEventListener("click", () => { $("confirmBar").classList.remove("show"); sendPublish(true); });
+$("confirmYes").addEventListener("click", () => { $("confirmBar").classList.remove("show"); enviando("instagram", () => sendPublish(true)); });
 
 // ── posts grid (app-owned, classified by SHACL) ──
 async function loadGrid(){
@@ -2212,10 +2249,11 @@ fetch("/api/config").then(r=>r.json()).then(c=>{
   ORDER.filter(k => k !== "universal" && k !== "instagram").forEach(buildPane);
   buildTabs();
   setTab("universal");
+  usoComeca();
   importFromAmora();
 }).catch(()=>{ buildUniversalPane();
   ORDER.filter(k => k !== "universal" && k !== "instagram").forEach(buildPane);
-  buildTabs(); setTab("universal"); importFromAmora(); });
+  buildTabs(); setTab("universal"); usoComeca(); importFromAmora(); });
 
 render();
 loadGrid();
