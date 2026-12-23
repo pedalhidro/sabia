@@ -363,7 +363,7 @@ const CH = {
   gcal:     { label:"Agenda", icon:"📅", maxText:2150, maxImages:0, needsText:false,
               hasTitle:true, maxTitle:255, titleLabel:"Título do evento",
               textLabel:"Descrição (opcional)", hasEvent:true,
-              targetLabel:"Google Agenda (calendario.pedalhidrografi.co)" },
+              targetLabel:"Google Agenda do grupo" },
 };
 const ORDER = ["universal", "instagram", "reel", "whatsapp", "telegram", "mastodon", "reddit", "email", "gcal"];
 // Recorte NÃO-DESTRUTIVO: as abas guardam o arquivo ORIGINAL + um "hint" de
@@ -1369,7 +1369,7 @@ function chRender(k){
           ${place ? `<div style="color:var(--muted);font-size:13px">📍 ${escapeHtml(place)}</div>` : ""}
           <div style="margin-top:8px;font-size:14px">${linkify(text) || '<span class="pvempty">Descrição (opcional)…</span>'}</div>
           <div style="color:var(--muted);font-size:12px;margin-top:10px">
-            📅 Google Agenda do grupo — aparece ao vivo em calendario.pedalhidrografi.co</div>
+            📅 Google Agenda do grupo — aparece na agenda de quem assina</div>
         </div>
       </div></div></div>`;
   }
