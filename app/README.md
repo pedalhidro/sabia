@@ -89,6 +89,23 @@ montar hints/checagens; não há números duplicados no código.
 
 Roda local (dry-run) e no **Cloud Run + Cloud Storage**.
 
+## Contagem de uso e créditos públicos
+
+`static/atencao.js`, `static/creditos.js` e `static/creditos.css` são **cópias**
+de `pedalhidro/atencao/client/`: mude lá e copie pra cá sem editar. Ao copiar,
+atualize o `?v=` (8 primeiros dígitos do sha1 do arquivo) no `composer.html`.
+
+- **Contagem de uso** (`atencao.js`): tempo de composição e posts que saíram,
+  em totais por dia, sem identificar ninguém.
+- **Créditos públicos da Abirutolândia** (`creditos.js` + `creditos.css`): lê o
+  saldo da caixa comum que paga a nuvem destes sites (`atencao.pedalhidrografi.co/pool`).
+  Mostra o saldo ao lado do título (🪙, que abre a recarga por Pix) e um aviso no
+  rodapé quando está acabando. Com os créditos **esgotados**, só a sugestão de
+  alt por IA (✨, `/api/alt-suggest`, a única API paga por uso) é desligada, e só
+  no navegador (o endpoint segue aberto); no lugar do ✨ entra o motivo, com o
+  caminho da recarga, e ele volta sozinho quando alguém recarrega. Publicar e
+  todo o resto seguem. Se a caixa não puder ser lida, nada é desligado.
+
 ## Rodar local (dry-run, sem postar de verdade)
 
 ```bash

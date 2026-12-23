@@ -191,11 +191,35 @@
   .mcanvas { position:relative; display:flex; align-items:center; justify-content:center;
              background:#f0f0f0; border-radius:8px; padding:8px; }
   .mcanvas canvas { max-width:100%; max-height:52vh; border-radius:4px; touch-action:none; cursor:grab; }
+
+  /* ── créditos públicos da Abirutolândia (creditos.js/.css, cópias de atencao/client) ── */
+  /* o saldo (🪙) mora ao lado do título; em tela estreita cai pra linha de baixo */
+  .topo { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between;
+          gap:4px 12px; margin:0 0 10px; }
+  .topo h1 { margin:0; }
+  .saldo { font-size:13px; color:#444; --creditos-badge-bg:#fff; --creditos-badge-line:var(--line); }
+  .saldo .creditos-badge { padding:4px 11px; }
+  /* o aviso fixo no rodapé (z-index 1100) taparia os botões do ajustador: some enquanto
+     ele está aberto (o aviso é inserido no fim do body, depois do #adjModal) */
+  #adjModal.show ~ .creditos-bar { display:none; }
+  /* o diálogo de recarga não herda os espaços dos campos desta página */
+  .creditos-dialog label { margin-bottom:0; }
+  .creditos-dialog textarea { min-height:0; }
+  /* créditos esgotados: o motivo no lugar do ✨ da sugestão de alt por IA */
+  .altoff button { border:0; background:none; padding:0; font:inherit; font-weight:600; color:inherit;
+                   text-decoration:underline; cursor:pointer; }
 </style>
+<!-- depois do <style> de propósito: no empate de especificidade (input[type=text] da
+     página × .creditos-dialog input) quem vem por último ganha, e tem que ser o diálogo -->
+<link rel="stylesheet" href="/static/creditos.css?v=f17b322a">
 </head>
 <body>
 <div class="page">
-  <h1>Novo anúncio do Pedal Hidrográfico 📣</h1>
+  <div class="topo">
+    <h1>Novo anúncio do Pedal Hidrográfico 📣</h1>
+    <!-- saldo dos créditos públicos: o creditos.js põe aqui o botão "🪙 restam R$ …" -->
+    <span class="saldo" id="saldo"></span>
+  </div>
   <!-- Aviso do IG_MANAGE_TOKEN (apagar) — preenchido no bootstrap quando o token
        morreu ou não enxerga mais os posts (renovação manual). -->
   <div id="tokenWarn" style="display:none;background:#fff7ed;border:1px solid #fdba74;
@@ -337,6 +361,7 @@
 </div>
 
 <script src="/static/atencao.js?v=f222d88e"></script>
+<script src="/static/creditos.js?v=9a02f25d"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const MAX = 2150;
@@ -390,6 +415,10 @@ let UNI_SAVED = null;             // {iri, sig, files}
 let cur = "universal";
 let DRY = true;                   // de /api/config
 let CFG = { channels: {}, media: {} };
+// Créditos públicos esgotados? Nasce do último estado que ESTE navegador viu (decide já
+// no boot) e segue o creditos.js (creditosNivel, mais abaixo). Fica fora do CFG, que o
+// bootstrap sobrescreve. Só desliga o ✨ da sugestão de alt (renderAlts).
+let semCreditos = !!window.Creditos && (Creditos.cached() || {}).level === "empty";
 
 function allPub(){ return ORDER.filter(k => k !== "universal"); }
 function chMaxText(k){ return k === "instagram" ? MAX : CH[k].maxText; }
@@ -835,8 +864,9 @@ async function enviando(k, envia){
 function postou(k){ if (usoConta && USO_REDE[k]) usoConta.done(USO_REDE[k]); }
 function usoComeca(){
   if (!window.Atencao || usoConta) return;
+  // só os campos do composer (.page): os do diálogo de recarga dos créditos não são compor
   const conteudo = () => [UNI, ...Object.values(ST)].map(c => c.files.length).join() + "|" + files.length + "|"
-    + [...document.querySelectorAll("textarea, input:not([type=checkbox]):not([type=file]):not([type=range])")]
+    + [...document.querySelectorAll(".page textarea, .page input:not([type=checkbox]):not([type=file]):not([type=range])")]
         .map(el => el.value).filter(Boolean).join("\n");
   let antes = conteudo(), compondo = false;
   usoConta = Atencao.start({
@@ -853,6 +883,36 @@ function usoComeca(){
       return compondo ? "COMPOSE" : "BROWSE";
     },
   });
+}
+// ── Créditos públicos da Abirutolândia (a caixa comum que paga a nuvem destes sites) ──
+// creditos.js e creditos.css são cópias de pedalhidro/atencao (client/): mudar lá e copiar.
+// O script lê o saldo, põe o 🪙 ao lado do título, mostra o aviso no rodapé quando está
+// acabando e abre a recarga por Pix. Com os créditos ESGOTADOS ("empty") só a sugestão
+// de alt por IA (✨, a única API paga por uso) é desligada, e volta sozinha quando alguém
+// recarrega; publicar e todo o resto seguem. Se a caixa não puder ser lida, nada desliga.
+let creditos = null;
+function creditosNivel(level){
+  const vazio = level === "empty";
+  if (vazio === semCreditos) return;   // só redesenha quando o ✨ muda (não atrapalha quem digita)
+  semCreditos = vazio;
+  ORDER.forEach(k => renderAlts(k));
+}
+function creditosComeca(){
+  if (!window.Creditos || creditos) return;
+  try {   // um tropeço aqui não pode derrubar o bootstrap (o catch dele remontaria as abas)
+    // O aviso é fixo no rodapé: enquanto aparece, a página ganha um respiro do tamanho
+    // dele, pra dar pra rolar o Publicar do fim da página pra cima do aviso.
+    const page = document.querySelector(".page");
+    creditos = Creditos.start({ badge: "#saldo", onLevel: creditosNivel,
+      onAlert(aviso){ if (!aviso) page.style.paddingBottom = ""; } });   // sumiu o aviso, some o respiro
+    const bar = document.querySelector(".creditos-bar");
+    if (!bar || !window.ResizeObserver) return;
+    new ResizeObserver(() => {
+      const r = bar.getBoundingClientRect();
+      if (!bar.hidden && !r.height) return;   // escondido pelo ajustador aberto: fica o respiro de antes
+      page.style.paddingBottom = bar.hidden ? "" : (Math.ceil(window.innerHeight - r.top) + 12) + "px";
+    }).observe(bar);
+  } catch (e) { console.error(e); }
 }
 async function postAll(){
   const res = $("f-universal-result"), all = $("f-universal-all");
@@ -1589,7 +1649,12 @@ function renderAlts(k){
   const need = k === "mastodon";
   const ALT_MAX = 500;   // espelha ttl_store.MAX_ALT_CHARS / shape SHACL
   const urlList = chUrlList(k);
-  host.innerHTML = fileList.map((f, i) => `
+  // Créditos públicos esgotados: sai o ✨ (a única API paga por uso) e entra o motivo,
+  // uma vez por lista, com o caminho da recarga. Volta sozinho (creditosNivel).
+  const semIA = CFG.alt_ai && semCreditos;
+  host.innerHTML = (semIA ? `
+    <div class="hint warn altoff">✨ Sugestão por IA desligada: créditos da Abirutolândia esgotados.
+      <button type="button">Recarregar com Pix</button></div>` : "") + fileList.map((f, i) => `
     <div style="display:flex;gap:8px;align-items:flex-start;margin:8px 0">
       <img src="${urlList[i] || ""}" alt=""
            style="width:56px;height:56px;object-fit:cover;border-radius:6px;flex:none">
@@ -1599,7 +1664,7 @@ function renderAlts(k){
         <div style="display:flex;gap:6px;align-items:flex-start">
           <textarea class="altin" data-i="${i}" maxlength="${ALT_MAX}" rows="2" style="flex:1"
                     placeholder="descreva a foto pra quem usa leitor de tela">${escapeHtml(altList[i] || "")}</textarea>
-          ${CFG.alt_ai ? `<button class="altai" data-i="${i}" title="sugerir com IA">✨</button>` : ""}
+          ${CFG.alt_ai && !semCreditos ? `<button class="altai" data-i="${i}" title="sugerir com IA">✨</button>` : ""}
         </div>
       </div>
       <div style="display:flex;flex-direction:column;gap:2px;flex:none">
@@ -1620,6 +1685,8 @@ function renderAlts(k){
     const c = host.querySelector(`[data-altcount="${i}"]`);
     if (c) c.textContent = `${inp.value.length} / ${ALT_MAX}`;
   }));
+  const recarga = host.querySelector(".altoff button");
+  if (recarga) recarga.addEventListener("click", () => { if (creditos) creditos.open(); });
   const resBox = $(k === "instagram" ? "result" : `f-${k}-result`);
   host.querySelectorAll(".altai").forEach(btn => btn.addEventListener("click", async () => {
     const i = Number(btn.dataset.i);
@@ -2249,10 +2316,11 @@ fetch("/api/config").then(r=>r.json()).then(c=>{
   buildTabs();
   setTab("universal");
   usoComeca();
+  creditosComeca();
   importFromAmora();
 }).catch(()=>{ buildUniversalPane();
   ORDER.filter(k => k !== "universal" && k !== "instagram").forEach(buildPane);
-  buildTabs(); setTab("universal"); usoComeca(); importFromAmora(); });
+  buildTabs(); setTab("universal"); usoComeca(); creditosComeca(); importFromAmora(); });
 
 render();
 loadGrid();
