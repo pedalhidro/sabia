@@ -211,7 +211,7 @@
 </style>
 <!-- depois do <style> de propósito: no empate de especificidade (input[type=text] da
      página × .creditos-dialog input) quem vem por último ganha, e tem que ser o diálogo -->
-<link rel="stylesheet" href="/static/creditos.css?v=f17b322a">
+<link rel="stylesheet" href="/static/creditos.css?v=05131d93">
 </head>
 <body>
 <div class="page">
@@ -361,7 +361,7 @@
 </div>
 
 <script src="/static/atencao.js?v=f222d88e"></script>
-<script src="/static/creditos.js?v=9a02f25d"></script>
+<script src="/static/creditos.js?v=243088b4"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const MAX = 2150;
@@ -1653,7 +1653,7 @@ function renderAlts(k){
   // uma vez por lista, com o caminho da recarga. Volta sozinho (creditosNivel).
   const semIA = CFG.alt_ai && semCreditos;
   host.innerHTML = (semIA ? `
-    <div class="hint warn altoff">✨ Sugestão por IA desligada: créditos da Abirutolândia esgotados.
+    <div class="hint warn altoff">✨ Sugestão por IA desligada: créditos da <a href="https://abiru.to/landia" target="_blank" rel="noopener">Abirutolândia</a> esgotados.
       <button type="button">Recarregar com Pix</button></div>` : "") + fileList.map((f, i) => `
     <div style="display:flex;gap:8px;align-items:flex-start;margin:8px 0">
       <img src="${urlList[i] || ""}" alt=""
