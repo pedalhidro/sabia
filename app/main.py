@@ -57,6 +57,20 @@ async def password_gate(request: Request, call_next):
                             headers={"WWW-Authenticate": 'Basic realm="ph-composer"'})
     return await call_next(request)
 
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """HTTPS only, no content sniffing, and no other site may frame the composer
+    (a framed "publicar" button is a click someone else chose for you)."""
+    resp = await call_next(request)
+    resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+    return resp
+
+
 # Serve uploaded images locally (in GCS mode they're served by the bucket).
 Config.LOCAL_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=str(Config.LOCAL_UPLOAD_DIR)), name="uploads")

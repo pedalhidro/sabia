@@ -31,9 +31,13 @@ if ! gcloud storage buckets describe "gs://$BUCKET" >/dev/null 2>&1; then
   gcloud storage buckets create "gs://$BUCKET" --location="$REGION" \
     --uniform-bucket-level-access
 fi
-echo ">> making bucket objects public-read..."
+# legacyObjectReader = download an object whose name you know. NOT objectViewer, which also
+# lets anyone LIST the bucket (the dataset and its backups live here too).
+echo ">> making bucket objects public-read (without listing)..."
 gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
-  --member=allUsers --role=roles/storage.objectViewer >/dev/null
+  --member=allUsers --role=roles/storage.legacyObjectReader >/dev/null
+gcloud storage buckets remove-iam-policy-binding "gs://$BUCKET" \
+  --member=allUsers --role=roles/storage.objectViewer >/dev/null 2>&1 || true   # older deploys granted it
 
 # Secrets from .env
 get_env() { grep -E "^$1=" .env 2>/dev/null | head -1 | cut -d= -f2- | sed "s/^[\"']//;s/[\"']$//" || true; }
