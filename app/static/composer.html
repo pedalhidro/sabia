@@ -452,6 +452,8 @@ async function respJson(r){
 }
 function parseHandles(s){ return (s||"").split(/[\s,]+/).map(h=>h.replace(/^@/,"")).filter(Boolean); }
 function escapeHtml(s){ return (s||"").replace(/[&<>"]/g, m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[m])); }
+// Os atributos de um link pra fora. Só http(s): um "javascript:" no registro não vira link.
+function linkOut(u){ return /^https?:\/\//i.test(u||"") ? `href="${escapeHtml(u)}" target="_blank" rel="noopener"` : ""; }
 function linkify(text){
   return escapeHtml(text)
     .replace(/(^|\s)@([A-Za-z0-9._]+)/g, '$1<a href="#">@$2</a>')
@@ -1222,7 +1224,7 @@ async function loadRecent(k){
     const label = escapeHtml(a.title || a.text || "(sem texto)");
     const img = a.thumb ? `<img src="${escapeHtml(a.thumb)}" alt="">` : "";
     const pill = a.is_posted ? "" : '<span class="draftpill">rascunho</span>';
-    const link = a.permalink ? ` <a href="${escapeHtml(a.permalink)}" target="_blank" rel="noopener">abrir</a>` : "";
+    const link = linkOut(a.permalink) && ` <a ${linkOut(a.permalink)}>abrir</a>`;
     // ✕ só quando o servidor diz que dá: rascunho, ou publicado há <24h num
     // canal com des-envio (Telegram/Mastodon/WhatsApp/Agenda).
     const del = a.deletable ? `<button class="rdel" data-iri="${escapeHtml(a.iri)}"
@@ -2253,12 +2255,11 @@ async function loadGrid(){
   const grid = $("postsGrid"), empty = $("gridEmpty");
   empty.style.display = posts.length ? "none" : "block";
   grid.innerHTML = posts.map(p => {
-    const href = p.permalink ? `href="${p.permalink}" target="_blank" rel="noopener"` : "";
     const img = p.thumb ? `<img src="${escapeHtml(p.thumb)}" alt="">` : '<div class="empty"></div>';
     const delAttrs = p.deletable ? "" :
       `disabled title="engajamento alto (${p.likes}♡ ${p.comments}💬 ${p.views} views) — não removível"`;
     return `<div class="gcell">
-      <a ${href}>${img}</a>
+      <a ${linkOut(p.permalink)}>${img}</a>
       <div class="meta">♡${p.likes} 💬${p.comments}${p.views?` ▶${p.views}`:""}</div>
       <button class="del" data-sc="${escapeHtml(p.shortcode)}" ${delAttrs}>✕</button>
     </div>`;
