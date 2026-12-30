@@ -230,6 +230,7 @@ forget()
 r = client.get("/api/order", headers={"X-Order": secret()})
 check("conta do sabiá fora do dimdim: não recebe o que não poderia devolver", r.status_code == 409 and "dimdim" in r.text, r.text)
 world.members = members
+check("…e abre assim que cadastrarem", client.get("/api/order", headers={"X-Order": secret()}).status_code == 200)
 forget()
 
 print("\n3) assinatura igual à da biblioteca que o dimdim usa (viem)")
@@ -718,6 +719,21 @@ together(6, lambda i: ttl_store.add_channel_announcement("telegram", f"junto-{i}
 main.storage.write_ttl = ttl_store.storage.write_ttl = real_write
 listed = {a["text"] for a in client.get("/api/announcements", params={"channel": "telegram"}).json()}
 check("6 anúncios gravados juntos: os 6 ficam", set(texts) <= listed, set(texts) - listed)
+real_read, data = Path.read_text, Path(Config.DATA_TTL)
+
+
+def read_then_someone_saves(self, *a, **k):
+    text = real_read(self, *a, **k)
+    if self == data:
+        Path.read_text = real_read
+        data.write_text(text + "# outro\n", encoding="utf-8")
+    return text
+
+
+Path.read_text = read_then_someone_saves
+before, version = main.storage.read_ttl()
+check("alguém grava no instante em que se lê: o velho não passa por cima", not main.storage.write_ttl(before, version)
+      and data.read_text(encoding="utf-8").endswith("# outro\n"))
 total = together(20, lambda i: state.change("contador", lambda d: {"n": (d or {"n": 0})["n"] + 1}))
 check("20 somas juntas dão 20", state.read("contador") == {"n": 20}, state.read("contador"))
 

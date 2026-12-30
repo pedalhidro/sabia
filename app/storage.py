@@ -5,6 +5,7 @@ dataset TTL.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import mimetypes
 import threading
@@ -80,11 +81,12 @@ def read_ttl() -> tuple[str, int]:
     uri = Config.DATA_TTL
     if uri.startswith("gs://"):
         return _gcs_read_text(uri)
-    p = Path(uri)
     try:
-        return p.read_text(encoding="utf-8"), p.stat().st_mtime_ns
+        text = Path(uri).read_text(encoding="utf-8")
     except FileNotFoundError:
         return "", 0
+    # do próprio texto: a data do arquivo, lida à parte, já podia ser a da gravação seguinte
+    return text, int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big")
 
 
 def write_ttl(text: str, version: int) -> bool:
@@ -94,7 +96,7 @@ def write_ttl(text: str, version: int) -> bool:
         return _gcs_write_text(uri, text, version)
     p = Path(uri)
     with _local_lock:
-        if (p.stat().st_mtime_ns if p.exists() else 0) != version:
+        if read_ttl()[1] != version:
             return False
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(p.suffix + ".tmp")

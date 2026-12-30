@@ -206,7 +206,7 @@ def check() -> None:
     O separador de domínio prova de uma vez o endereço, a rede, o nome e a versão da moeda. O
     dimdim tem que ser o da mesma rede, e a conta do sabiá tem que estar nele: sem isso ele não
     entrega as moedas dela, e receber sem poder devolver não vale."""
-    global _checked
+    global _checked, _people
     missing = problem()
     if missing:
         raise Closed(f"Publicar está fechado: {missing}.")
@@ -222,6 +222,7 @@ def check() -> None:
             raise Closed("Publicar está fechado: o dimdim configurado (api) é de outra rede.")
         if str(about.get("token") or setting("token")).lower() != setting("token").lower():
             raise Closed("Publicar está fechado: a moeda configurada não é a que o dimdim usa.")
+        _people = (0.0, [])                # a lista de agora: podem ter acabado de cadastrar
         if not member(account()):
             raise Closed("Publicar está fechado: a conta do sabiá ainda não está no dimdim.")
     except Trouble as exc:
