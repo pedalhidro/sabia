@@ -151,10 +151,11 @@ for v in $CHANNEL_PLAIN_VARS; do
   if [ -n "$val" ]; then ENV_VARS="$ENV_VARS,$v=$val"; fi
 done
 # --quiet: sem prompts (rodando fora de um TTY o gcloud travava aqui).
-# Memory: every upload (up to 32 MB) is held in memory before anybody checks who sent it, and 20 at
-# a time fit in 1 GB. The defaults (80 at a time, 512 MB) let anyone take the service down.
+# Memory: every upload (up to 32 MB) is held in memory, and once more while it is read, before anybody
+# checks who sent it; 10 at a time fit in 1 GB. The defaults (80 at a time, 512 MB), and even 20 at a
+# time, let anyone take the service down by uploading at once.
 gcloud run deploy "$SERVICE" --source . --region "$REGION" --quiet \
-  --allow-unauthenticated --concurrency 20 --memory 1Gi \
+  --allow-unauthenticated --concurrency 10 --memory 1Gi \
   --set-env-vars "$ENV_VARS" \
   --set-secrets "$SECRET_FLAGS"
 # A rollback made in the console pins the traffic to that revision: without this, nothing new goes live.

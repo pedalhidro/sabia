@@ -38,7 +38,7 @@ MAX_POSTS = 2         # publicar, apagar e publicar corrigido, em cada rede
 MAX_TRIES = 5         # tentativas por rede: a recusa da rede não gasta o pagamento, mas tem fim
 MAX_REFUNDS = 5       # devoluções que uma pessoa pega sozinha por dia: os envios do dia são de todo mundo
 # As duas juntas também guardam a cota do Instagram (400 imagens por dia, até as que não saem): quem
-# erra de propósito e pega o dinheiro de volta gasta no máximo 5 × 5 × 10.
+# erra de propósito e pega o dinheiro de volta gasta no máximo 6 pedidos × 5 tentativas × 11.
 NOT_SOCIAL = ("gcal", "email")   # sozinhos não abrem os presentes: não são "o anúncio no ar"
 
 
@@ -232,7 +232,8 @@ def settle(pid: str, channel: str, went_out: Optional[bool]) -> None:
     if not asked:
         went_out, media = instagram.went_out(c.get("ref", ""))
         if went_out is None:
-            raise Refused("O Instagram ainda não sabe dizer. Tente de novo em uns minutos.", unknown=True)
+            raise Refused("O Instagram ainda não sabe dizer. Tente de novo em uns minutos; se continuar "
+                          "assim, fale com quem cuida do sabiá.", unknown=True)
         url = media.get("permalink", "")
     if went_out is None:
         raise Refused("Diga se o anúncio saiu ou não nesta rede.", 400)
@@ -271,10 +272,13 @@ def deleting(pid: str, iri: str) -> str:
 
 def deleted(pid: str, channel: str, iri: str, ok: bool) -> None:
     """A rede respondeu ao pedido de apagar este anúncio (também quando foi quem cuida do sabiá que
-    apagou). Só muda o pedido se ele ainda é o que está no ar por ele."""
+    apagou). Só muda o pedido se ele ainda é o que está no ar por ele: pelo iri, ou, se o pedido não o sabe
+    (veio de settle), pela tentativa que o publicou."""
+    mark = author(iri).get("mark")
+
     def change(d):
         c = d and d["channels"].get(channel)     # sem d: um pedido de antes de a moeda mudar de rede
-        if not c or c.get("iri") != iri or c["st"] not in ("sent", "deleting"):
+        if not c or c["st"] not in ("sent", "deleting") or (c.get("iri") or c["mark"]) not in (iri, mark):
             return None
         c.update(st="deleted" if ok else "sent", at=int(time.time()))
         return d
@@ -307,8 +311,8 @@ def _why_no_gifts(d: dict) -> str:
 
 
 def _seen_as(name: str) -> str:
-    """O nome como se lê na tela: sem maiúsculas nem caracteres invisíveis."""
-    return "".join(c for c in unicodedata.normalize("NFKC", name).casefold() if unicodedata.category(c) != "Cf").strip()
+    """O texto como se lê de relance: sem maiúsculas, acento, espaço, traço nem caracteres invisíveis."""
+    return "".join(c for c in unicodedata.normalize("NFKD", name).casefold() if unicodedata.category(c)[0] in "LNS")
 
 
 def people(pid: str) -> List[dict]:
@@ -403,7 +407,9 @@ def deliver(pid: str, alone: bool = False) -> None:
                 _slot(pid, i, done=True)
             elif time.time() - slot["at"] > RESEND and _reserve(pid, i, slot["at"]):
                 today = time.strftime("%Y-%m-%d", time.gmtime())
-                if alone and not state.count(f"refunds/{today}/{slot['to'][2:]}", MAX_REFUNDS):
+                # anota QUAIS, não quantas vezes: insistir na mesma, porque o dimdim recusou, não gasta outra
+                if alone and pid not in state.change(f"refunds/{today}/{slot['to'][2:]}", lambda d:
+                                                     None if len(d or {}) >= MAX_REFUNDS else {**(d or {}), pid: 1}):
                     _slot(pid, i, at=0)
                     raise Refused(f"A devolução está anotada, mas são até {MAX_REFUNDS} por dia pra cada pessoa. "
                                   "Peça de novo amanhã, ou fale com quem cuida do sabiá.", 429)
@@ -529,9 +535,11 @@ def listing(q: str = "", limit: int = 60) -> List[dict]:
         names = {}
     if q:
         recent = [(pid, p) for pid, p in recent
-                  if _seen_as(q) in _seen_as(f"{pid} {p['from']} {names.get(p['from'], '')} {p['text']}")]
+                  if _seen_as(q) in _seen_as(f"0x{pid} {p['from']} {names.get(p['from'], '')} {p['text']}")]
     for pid, p in recent[:limit]:
         doc = state.read(_order(pid))
+        if doc and doc.get("cancelled"):
+            doc = _catch_up(pid, doc)        # a devolução pode ter chegado sem ninguém abrir o pedido
         got.append({"payment": pid, "from": coin.checksum(p["from"]), "name": names.get(p["from"], ""),
                     "value": coin.text(int(p["value"])), "text": p["text"], "order": bool(doc and doc["owner"]),
                     "returned": _went(doc["out"][0]) if doc and doc.get("cancelled") else "",

@@ -83,8 +83,9 @@ INSTAGRAM_MAX_TEXT = 2150
 
 # Canais cujo provedor deixa a app APAGAR um anúncio já publicado (Telegram
 # deleteMessage, Mastodon DELETE /statuses, Whapi DELETE /messages, Agenda
-# events.delete). Reel/e-mail não têm des-envio; o Instagram tem fluxo próprio.
-DELETABLE_CHANNELS = {"telegram", "mastodon", "whatsapp", "gcal"}
+# events.delete). O Reel sai pelo mesmo DELETE /{media-id} da foto do Instagram;
+# e-mail não tem des-envio, e o Instagram (foto) tem fluxo próprio.
+DELETABLE_CHANNELS = {"telegram", "mastodon", "whatsapp", "gcal", "reel"}
 # Texto alternativo: até 500 caracteres (espelha a ph:AnnouncementImageAltTextShape
 # — conciso pra leitor de tela, mas com espaço pra transcrever um cartaz).
 MAX_ALT_CHARS = 500

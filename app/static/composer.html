@@ -1197,7 +1197,8 @@ async function chSend(k, confirmFlag){
       const p = j.result || {};
       if (p.id && !p.dry_run) postou(k);
       let msg = p.dry_run ? `✅ DRY-RUN (não enviou pro ${CH[k].label}). `
-              : p.id ? `✅ Publicado!${p.permalink ? " " + p.permalink : ""}\n` : "✅ Rascunho salvo.\n";
+              : p.id != null ? `✅ Publicado!${p.permalink ? " " + p.permalink : ""}\n` : "✅ Rascunho salvo.\n";
+      if (j.warning) msg = "⚠️ " + j.warning + "\n" + msg;
       const v = j.validation || {};
       if (v.ran) msg += v.conforms ? "SHACL: conforme ✔" : "SHACL VIOLAÇÕES:\n- " + v.violations.join("\n- ");
       res.className = "result " + ((v.ran && !v.conforms) ? "err" : "ok");
@@ -2225,7 +2226,7 @@ async function sendPublish(confirm){
       const ig = j.instagram || {};
       if (ig.id && !ig.dry_run) postou("instagram");
       let msg = ig.dry_run ? "✅ DRY-RUN (não postou no Instagram). " :
-                ig.id ? `✅ Publicado! ${ig.permalink}\n` : "✅ Rascunho salvo.\n";
+                ig.id != null ? `✅ Publicado! ${ig.permalink}\n` : "✅ Rascunho salvo.\n";
       if (j.warning) msg = "⚠️ " + j.warning + "\n" + msg;
       const v = j.validation || {};
       if(v.ran) msg += v.conforms ? "SHACL: conforme ✔" : "SHACL VIOLAÇÕES:\n- " + v.violations.join("\n- ");
@@ -2287,7 +2288,8 @@ async function removePost(shortcode, cell){
     } else {
       const ig = j.instagram || {};
       gridMsg("ok", ig.dry_run ? "✅ Removido do registro (DRY-RUN — não apagou no Instagram)."
-                               : "✅ Post removido do Instagram e do registro.");
+        : ig.deleted || ig.already_gone ? "✅ Post removido do Instagram e do registro."
+        : "⚠️ Saiu só do registro do sabiá: não sei qual é o post no Instagram. Apague por lá.");
       await loadGrid();   // refresh the grid (deleted post disappears)
     }
   } catch(err){

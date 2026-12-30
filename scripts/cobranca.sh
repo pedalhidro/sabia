@@ -119,11 +119,14 @@ preparar() {
   echo "→ Carteira e senhas"
   openssl rand -hex 32 | tr -d '\n' | secret "$WALLET"
   password | secret "$ADMIN"
-  if g secrets describe "$BOT" >/dev/null 2>&1 && ! grep -q '^BOT_PASSWORD ' <<<"$now"; then
-    # a senha antiga era a do site inteiro, e gente a conhece; esta é só do robô
-    if [ -n "$DRY" ]; then echo "DRY: trocar a senha do robô ($BOT)" >&2
-    else password | g secrets versions add "$BOT" --data-file=- >/dev/null; echo "  $BOT: senha nova"; fi
-  else password | secret "$BOT"; fi
+  if grep -q '^BOT_PASSWORD ' <<<"$now"; then echo "  $BOT: já existe"
+  elif [ -n "$DRY" ]; then echo "DRY: trocar a senha do robô ($BOT)" >&2
+  else
+    # a senha antiga era a do site inteiro, e gente a conhece; esta é só do robô. Se a consulta falhar,
+    # o "create" recusa o que já existe e para tudo, em vez de a antiga ficar
+    g secrets describe "$BOT" >/dev/null 2>&1 || g secrets create "$BOT" --replication-policy=automatic >/dev/null
+    password | g secrets versions add "$BOT" --data-file=- >/dev/null; echo "  $BOT: senha nova"
+  fi
   for s in $(awk '{print $2}' <<<"$now" | sort -u) "$WALLET" "$ADMIN" "$BOT"; do
     allow secrets add-iam-policy-binding "$s" --role=roles/secretmanager.secretAccessor
   done

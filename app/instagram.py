@@ -149,7 +149,7 @@ def delete_media(media_id: str) -> dict:
         if _is_missing_media(exc.code, err):
             if _still_live(media_id):
                 raise PublishError("O post continua no ar, mas o token de apagar (IG_MANAGE_TOKEN) não o "
-                                   "enxerga mais. Apague direto no Instagram.")
+                                   "enxerga mais. Quem cuida da conta pode apagar direto no Instagram.")
             return {"deleted": False, "already_gone": True, "dry_run": False}
         # Reporta o erro REAL do IG (a mensagem dele já diz o que é). Só o caso
         # clássico — token expirado, code 190 — ganha a dica acionável.
@@ -213,6 +213,7 @@ def publish(
     user_tags: Optional[List[str]] = None,      # usernames to tag on the image
     collaborators: Optional[List[str]] = None,  # usernames invited to collab
     before: Callable[[str], None] = nothing,    # chamado logo antes do passo sem volta
+    made: Optional[dict] = None,                # fotos que uma tentativa anterior já preparou: servem de novo
 ) -> dict:
     """Publish a post. Returns {"id", "permalink", "dry_run"} e, se o Instagram publicou deixando
     alguma coisa pra trás, "dropped" (o config_issue dele)."""
@@ -247,11 +248,13 @@ def publish(
             location_id=location_id, user_tags=tags_param, collaborators=collab_param,
         )
     else:
-        children = []
+        children, made = [], {} if made is None else made
         for i, url in enumerate(image_urls):   # num carrossel, a marcação vai numa das fotos: a primeira
-            cid = _create_container(user, token, url, is_carousel_item=True, user_tags=None if i else tags_param)
-            _wait_ready(cid, token)  # each child must finish before the carousel
-            children.append(cid)
+            photo = (url, None if i else tags_param)
+            if photo not in made:              # cada uma gasta a cota do dia, mesmo que o post não saia
+                made[photo] = _create_container(user, token, url, is_carousel_item=True, user_tags=photo[1])
+                _wait_ready(made[photo], token)  # each child must finish before the carousel
+            children.append(made[photo])
         creation_id = _create_carousel(
             user, token, children, caption=caption,
             location_id=location_id, collaborators=collab_param,
@@ -323,12 +326,13 @@ def went_out(ref: str) -> Tuple[Optional[bool], dict]:
         return sure, {}
     new = [m for m in recent if _epoch(m.get("timestamp")) >= int(since) - 60
            and (m.get("media_product_type", kind) == "REELS") == (kind == "REELS")]
-    ours = [m for m in new if _mark(m.get("caption")) == mark]
+    ours = [m for m in new if _mark(m.get("caption")) == mark != _mark("")]   # sem legenda, nada diz qual é o nosso
     if ours:
         return True, ours[0] if len(ours) == 1 else {}
-    # cedo demais, um post novo sem a legenda à vista, ou uma lista que não chega até lá: pode ser o nosso
-    blind = any("caption" not in m for m in new) or (len(recent) >= RECENT
-                                                     and _epoch(recent[-1].get("timestamp")) > int(since))
+    # cedo demais, um post daquela hora sem a legenda à vista (ou sem letras, como a nossa), ou uma
+    # lista que não chega até lá: pode ser o nosso
+    blind = any(("caption" not in m or _mark(m["caption"]) == mark) and _epoch(m.get("timestamp")) <= int(since) + 3600
+                for m in new) or (len(recent) >= RECENT and _epoch(recent[-1].get("timestamp")) > int(since))
     if blind or time.time() - int(since) < 300:
         return sure, {}
     return sure or False, {}

@@ -59,6 +59,11 @@ Ler é de todo mundo. Publicar e apagar dependem do `mode` de `app/hidroreais.js
 | `senha` | quem cuida do sabiá e o robô do Telegram | quem cuida apaga tudo, a qualquer hora e com quantas curtidas tiver; o robô, só o que ele publicou |
 | `pago` | os dois acima, e quem paga em hidroreais | igual, e quem pagou apaga o próprio anúncio até dar os presentes |
 
+Fora quem cuida, só dá pra apagar nas primeiras 24 h (no Instagram, enquanto tiver menos de 5 curtidas,
+2 comentários e 300 views; o Reel sai como a foto). Reddit e e-mail não se apagam por aqui, nem por quem
+cuida: só na própria rede. Pra devolver o dinheiro de um pedido assim, quem cuida apaga por lá, toca em
+**Liberar** nessa rede e depois em **Devolver**.
+
 Quem cuida entra com a senha `ADMIN_PASSWORD`; o robô (`pedalbot`) manda a `BOT_PASSWORD`.
 Senha com menos de 16 letras não vale. Um `mode` escrito errado, uma senha ou a carteira
 faltando **fecham** a porta, nunca abrem. Trocar o `mode` é um commit: publica sozinho na `main`.
@@ -121,7 +126,8 @@ quem publicou cada anúncio em `authors/…`.
 - **Parar às pressas:** `mode` `"senha"`. Para tudo o que é de quem pagou, inclusive presentes, e
   volta de onde estava com `"pago"`. Não volte a versão pelo console do Cloud Run pra isso: a antiga
   pode ser uma em que qualquer pessoa publica.
-- **Trocar a senha de quem cuida** (o segundo comando é o que derruba a antiga):
+- **Trocar a senha de quem cuida** (o segundo bloco derruba a antiga; o terceiro mostra a nova, pra
+  guardar num gerenciador de senhas):
 
   ```bash
   openssl rand -base64 30 | tr '+/' '-_' | tr -d '\n' | gcloud secrets versions add sabia-admin-password --data-file=- --project=pedal-hidrografico
@@ -129,6 +135,11 @@ quem publicou cada anúncio em `authors/…`.
 
   ```bash
   gcloud run services update ph-composer --project=pedal-hidrografico --region=southamerica-east1 --update-labels=senha=$(date +%s)
+  gcloud run services update-traffic ph-composer --project=pedal-hidrografico --region=southamerica-east1 --to-latest
+  ```
+
+  ```bash
+  gcloud secrets versions access latest --secret=sabia-admin-password --project=pedal-hidrografico
   ```
 
 - **"Paguei e a página não viu":** quem cuida procura pelo nome, pelo endereço ou pela mensagem. Se
@@ -309,7 +320,7 @@ perfeitamente e mesmo assim nunca conseguir apagar:
 
 `graph.instagram.com` responde `Unsupported delete request`: **não existe**
 DELETE lá. Quando o token de apagar morre, a app continua publicando e só o ✕
-quebra (502) — falha silenciosa. Rode o `check_tokens.py` nessa hora.
+quebra (422, com o motivo na tela). Rode o `check_tokens.py` nessa hora.
 
 O `IG_MANAGE_TOKEN` é um token de PÁGINA tirado de um token de usuário de longa
 duração (`python scripts/refresh_manage_token.py`). Ele tem **dois relógios

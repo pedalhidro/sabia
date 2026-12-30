@@ -426,7 +426,10 @@ def list_posts() -> JSONResponse:
     if old() and _building.acquire(blocking=not _grid[0]):
         try:
             if old():                 # quem esperou a vez já encontra pronta
-                _grid = (time.monotonic(), _classified_grid(ttl_store.load_dataset()))
+                was, grid = _grid, _classified_grid(ttl_store.load_dataset())
+                if _grid is not was:  # publicaram ou apagaram no meio: esta já nasceu velha
+                    return JSONResponse(grid)
+                _grid = (time.monotonic(), grid)
         finally:
             _building.release()
     return JSONResponse(_grid[1])
@@ -526,7 +529,8 @@ def _record(request: Request, ticket: orders.Ticket, url: str, iri: str, posted:
     se o dataset falhar, o anúncio continua no ar e a pessoa precisa saber disso, não de um erro."""
     if ticket.pid:
         _note(ticket.sent, url, iri)
-        _note(orders.remember, iri, {"by": "order", "order": ticket.pid, "channel": ticket.channel})
+        _note(orders.remember, iri, {"by": "order", "order": ticket.pid, "channel": ticket.channel,
+                                      "mark": ticket.mark})
     elif request.state.who == "bot":
         _note(orders.remember, iri, {"by": "bot"})
     try:
@@ -552,8 +556,8 @@ def _validated(ttl: str) -> dict:
         return UNCHECKED
 
 
-LOST = {"USER_TAGGING_FAILURE": "Publicado SEM as marcações: o Instagram não as pôs. Marque direto no app, se quiser.",
-        "CAPTION_NOT_ATTACHED": "Publicado SEM a legenda: o Instagram não a pôs. Cole o texto direto no app."}
+LOST = {"USER_TAGGING_FAILURE": "Publicado SEM as marcações: o Instagram não as pôs. Quem cuida da conta pode marcar por lá.",
+        "CAPTION_NOT_ATTACHED": "Publicado SEM a legenda: o Instagram não a pôs. Quem cuida da conta pode colar o texto por lá."}
 
 
 def _lost(pub: dict) -> str:
@@ -614,6 +618,7 @@ def api_publish(
         if channel == "universal" or not posted:
             raise Refused("Com pedido pago dá pra publicar; rascunho e matriz ficam no seu aparelho.", 403)
         to, subreddit, derived_from = "", "", ""   # destino é sempre o do coletivo
+        orders.paid(access.order(request))   # antes de ler os arquivos: eles ocupam a memória de todo mundo
     if channel == "universal":
         return _record_universal(request, images, blocks, title, alts)
     if channel != "instagram":
@@ -660,6 +665,7 @@ def api_publish(
             attempts.append(([], collab))
         if tags or collab:
             attempts.append(([], []))
+        made: dict = {}
         for n, (try_tags, try_collab) in enumerate(attempts):
             try:
                 pub = publish(
@@ -667,7 +673,7 @@ def api_publish(
                     location_id=location_id or None,
                     user_tags=try_tags or None,
                     collaborators=try_collab or None,
-                    before=before,
+                    before=before, made=made,
                 )
             except Unsure:
                 raise
@@ -683,7 +689,7 @@ def api_publish(
             if dropped:
                 warning = ("Publicado SEM " + ", ".join("@" + h for h in dropped)
                            + " — o Instagram recusou marcar essa(s) conta(s) (grafia errada, "
-                             "conta apagada ou que não aceita marcação). Marque direto no app, se quiser.")
+                             "conta apagada ou que não aceita marcação). Quem cuida da conta pode marcar por lá.")
                 log.warning("publish instagram: %s", warning)
             # o registro reflete o que foi ao ar
             tags = [] if pub.get("dropped") == "USER_TAGGING_FAILURE" else try_tags

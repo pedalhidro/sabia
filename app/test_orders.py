@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import itertools
 import json
 import re
@@ -369,6 +370,9 @@ for late in (150, 11_000, 60_000):      # blocos entre pagar e voltar: 12 minuto
     check("…e se o outro está fora do ar, não acha", not look_again(s))
     world.quirk = {two: dead}
     check("…mas o bloco não fica como lido: a próxima olhada acha", look_again(s))
+world.quirk = {}
+forget()
+look_again(s)                          # os dois nós de acordo: a posição chega ao fim
 world.quirk = {two: dead}
 forget()
 coin.payments(max_age=0)
@@ -393,7 +397,54 @@ world.pay(ANA, text=look(s)["message"])
 world.head += 9000
 forget()
 check("nó que só lê faixas pequenas: pergunta em pedaços menores, e acha", look(s)["paid"] and wide)
+coin._json, s = real_json, secret()
+world.pay(ANA, text=look(s)["message"])
+world.head += 9000
+forget()
+world.quirk, coin._json = {two: dead}, lambda url, *a, **k: (picky if url == one else real_json)(url, *a, **k)
+check("…também quando o outro nó caiu", look(s)["paid"], look(s)["trouble"])
+refused = []
+
+
+def hiccup(url, body=None, timeout=12):
+    """O nó two recusa só a primeira pergunta."""
+    if url == two and (body or {}).get("method") == "eth_getLogs" and not refused:
+        refused.append(1)
+        return {"error": {"code": -32000, "message": "too many requests"}}
+    return real_json(url, body, timeout)
+
+
+world.quirk, coin._json = {}, real_json
+forget()
+s = secret()
+world.pay(ANA, text=look(s)["message"])
+world.head += 20_000
+world.quirk, coin._json = {one: lambda logs: []}, hiccup
+missed = not look_again(s)
+world.quirk, coin._json = {}, real_json
+check("um pedaço que os dois nós não mostraram não fica pra trás, mesmo que tenham mostrado o seguinte", missed and look_again(s), missed)
+# um nó VIVO mas parado faz tempo (responde "nada" sobre blocos que não tem): a rede é o nó mais à frente,
+# e o atrasado não vira testemunha — senão o pagamento no nó são fica invisível
+world.quirk, coin._json = {}, real_json
+forget()
+s = secret()
+world.pay(ANA, text=look(s)["message"])
+world.head += 20_000
+
+
+def one_stuck(url, body=None, timeout=12):
+    m = (body or {}).get("method")
+    if url == one and m == "eth_blockNumber":
+        return {"result": hex(max(0, world.head - 50_000))}   # o primeiro nó parou lá atrás
+    if url == one and m == "eth_getLogs":
+        return {"result": []}                                 # e não tem os blocos recentes
+    return real_json(url, body, timeout)
+
+
+coin._json = one_stuck
+found_stuck = look_again(s)
 coin._json = real_json
+check("um nó vivo mas atrasado não cega o leitor: acha no nó que está em dia", found_stuck, look(s)["trouble"])
 world.quirk = {two: lambda logs: [{**e, "logIndex": hex(int(e["logIndex"], 16) + 7)} for e in logs]}
 forget()
 seen = len(coin.payments())
@@ -512,6 +563,25 @@ publish(s, "instagram", images=1, caption="faz tempo")
 NET["instagram"] = "ok"
 CONTAINERS[orders.find(s)[1]["channels"]["instagram"]["ref"].split(" ")[0]] = "EXPIRED"
 age(s, 90 * 86400)
+real_get = instagram._get
+
+
+def silent(match, broke=TimeoutError("timed out")):
+    """As leituras do Instagram que batem com match falham."""
+    def get(path, params):
+        if match(path):
+            raise broke
+        return real_get(path, params)
+    instagram._get = get
+
+
+box = orders.find(s)[1]["channels"]["instagram"]["ref"].split(" ")[0]
+for quiet in (box, "me/media"):
+    silent(lambda path: path == quiet)
+    check("sem resposta do Instagram não há “não saiu”", post("settle", s, channel="instagram").json().get("unknown"), quiet)
+instagram._get = real_get
+publish(bought(BIA), "instagram", images=1, caption="faz tempo")
+MEDIA[f"M{len(MEDIA)}"]["timestamp"] = "2026-01-01T00:00:00+0000"       # o mesmo texto, muito antes
 long_ago, instagram.RECENT = instagram.RECENT, min(3, len(MEDIA))
 check("tantos posts depois que a lista não chega até lá: não sabe", post("settle", s, channel="instagram").json().get("unknown"))
 instagram.RECENT = long_ago
@@ -525,8 +595,13 @@ for how, stuck in (("refuse_after", ""), ("refuse_after", "FINISHED"), ("timeout
     NET["instagram"], IG["stuck"] = "ok", ""
     check(f"Instagram: {how}, container {stuck or 'PUBLISHED'}, e o post no ar → publicado, com o link certo", r.status_code == 200
           and on_air(s, "instagram")["url"].endswith(f"/M{len(MEDIA)}/") and not look(s)["refundable"], r.text)
+real_post = instagram._post
+instagram._post = lambda path, params, final=False: {} if (said := real_post(path, params, final)) and final else said
 s = bought()
-CONTAINERS_BEFORE = len(CONTAINERS)
+publish(s, "instagram", images=1, caption="publicou e não disse qual")
+instagram._post = real_post
+check("publicou e não disse o id: procura, e acha o link", on_air(s, "instagram")["url"].endswith(f"/M{len(MEDIA)}/"), on_air(s, "instagram"))
+s = bought()
 NET["instagram"], IG["stuck"], IG["blind"] = "timeout_after", "FINISHED", True
 r = publish(s, "instagram", images=1, caption="demora a aparecer")
 check("no ar, mas ainda sem aparecer: não sabe", r.json().get("unknown"), r.text)
@@ -555,7 +630,13 @@ publish(b, "instagram", images=1, caption="o da Bia")
 check("dois posts no mesmo minuto: cada pedido fica com o seu", on_air(a, "instagram")["url"].endswith(f"/M{len(MEDIA) - 1}/")
       and on_air(b, "instagram")["url"].endswith(f"/M{len(MEDIA)}/"), (on_air(a, "instagram"), on_air(b, "instagram")))
 NET["instagram"] = "ok"
-publish(a, "instagram", images=1, caption="não pode de novo")
+for words in ("", "🚲🚲"):
+    publish(bought(BIA), "instagram", images=1, caption=words)
+    s = bought()
+    NET["instagram"] = "timeout_before"
+    publish(s, "instagram", images=1, caption=words)
+    NET["instagram"] = "ok"
+    check(f"post sem palavras ({words!r}): não fica com o de outra pessoa", on_air(s, "instagram")["st"] == "unknown", on_air(s, "instagram"))
 s, film = bought(), ("f.mp4", b"filme", "video/mp4")
 publish(s, "instagram", images=1, caption="mesmo texto")
 NET["instagram"] = "timeout_after"
@@ -882,15 +963,15 @@ check("o dimdim recusou: a lista não diz que devolveu", r.status_code == 409 an
 r = give_back(pid)
 check("quem cuida devolve um pagamento sem pedido", r.status_code == 200 and world.coins[EVA] == have + 50 * COIN, r.text)
 check("e aí o código não vale mais", not look(s)["paid"])
-check("a lista de quem cuida conta a história", row(pid)["returned"] == "sent" and not row(pid)["order"], row(pid))
+check("a lista de quem cuida conta a história", row(pid)["returned"] == "done" and not row(pid)["order"], row(pid))
 
 lost = world.pay(FIA, text="esqueci o código")
 for _ in range(60):
     world.pay(STRANGER, "1")
 coin._looked = float("-inf")
-found = {q: bool(row(lost, q)) for q in ("", "esqueci", "BIA", FIA, lost[-9:], "eva")}
-check("sessenta pagamentos depois ele some da lista, e a busca acha: pela mensagem, pelo nome, pelo endereço",
-      list(found.values()) == [False, True, True, True, True, False], found)
+found = {q: bool(row(lost, q)) for q in ("", "ESQUECI O CODIGO", "BIA", FIA, lost[-9:], "0x" + lost[:64], "eva")}
+check("sessenta pagamentos depois ele some da lista, e a busca acha: pela mensagem, pelo nome, pelo endereço, pela transação",
+      list(found.values()) == [False, True, True, True, True, True, False], found)
 hog = person(0x7000)
 bills = [bought(hog, amount="50") for _ in range(orders.MAX_REFUNDS + 1)]
 n = len(world.relayed)
@@ -898,6 +979,11 @@ codes = [r.status_code for r in together(len(bills), lambda i: post("refund", bi
 left = next(s for s, c in zip(bills, codes) if c != 200)
 check("uma pessoa sozinha não gasta os envios do dia de todo mundo", sorted(codes) == [200] * orders.MAX_REFUNDS + [429]
       and len(world.relayed) == n + orders.MAX_REFUNDS and look(left)["returned"]["st"] == "waiting", codes)
+s, world.relay = bought(person(0x7001)), "busy"
+for _ in range(orders.MAX_REFUNDS + 1):
+    post("refund", s)
+world.relay = "ok"
+check("insistir numa devolução que o dimdim recusou não gasta as do dia", post("refund", s).status_code == 200, look(s)["returned"])
 check("…e isso não atrapalha os outros, nem quem cuida", post("refund", bought(GIL)).status_code == 200
       and give_back(orders.find(left)[0]).status_code == 200 and world.coins[hog] == 50 * COIN * len(bills))
 
@@ -1004,7 +1090,12 @@ NET["instagram"], IG["lost_access"] = "ok", True
 r = gone({"X-Order": s})
 check("o token de apagar perdeu o acesso: não diz que apagou", r.status_code == 422 and "continua no ar" in r.text
       and on_air(s, "instagram")["st"] == "sent" and short in client.get("/api/posts").text, r.text)
-IG["lost_access"] = False
+for broke in (TimeoutError("timed out"), instagram.urllib.error.HTTPError("", 400, "", {}, io.BytesIO(b'{"error": {"code": 190}}'))):
+    silent(lambda path: path == short, broke)
+    r = gone({"X-Order": s})
+    check("…nem quando o de publicar também não responde", r.status_code == 422 and "Não consegui conferir" in r.text
+          and on_air(s, "instagram")["st"] == "sent" and short in client.get("/api/posts").text, r.text)
+IG["lost_access"], instagram._get = False, real_get
 MEDIA[short]["gone"] = True
 check("…e o que alguém já apagou por lá, sai", gone({"X-Order": s}).status_code == 200 and on_air(s, "instagram")["st"] == "deleted")
 s = bought(ANA)
@@ -1016,8 +1107,9 @@ check("saiu e o Instagram não disse qual é: publicado, sem link", r.status_cod
 r = gone({"X-Order": s})
 check("…e quem pagou não consegue “apagar” o que o sabiá não sabe qual é", r.status_code == 409 and "Não sei qual" in r.text
       and on_air(s, "instagram")["st"] == "sent", r.text)
-check("…quem cuida tira da lista, depois de apagar por lá", gone(basic(ADMIN)).status_code == 200
-      and on_air(s, "instagram")["st"] == "deleted")
+r = gone(basic(ADMIN))
+check("…quem cuida tira da lista (o aviso de que o post pode seguir no ar fica na página)", r.status_code == 200
+      and not r.json()["instagram"]["deleted"] and on_air(s, "instagram")["st"] == "deleted", r.text)
 iri = publish(basic(BOT), text="do robô").json()["iri"]
 check("o robô apaga o que publicou", erase(basic(BOT)).status_code == 200)
 iri = publish(basic(BOT), text="rascunho do robô", posted=False).json()["iri"]
@@ -1148,8 +1240,17 @@ r = client.post("/api/token-refresh")
 check("renovar sem conseguir guardar é falha (o job fica vermelho)", r.status_code == 502 and r.json()["persist_error"], r.text)
 
 print("\n14) o que entra e o que sai")
+check("o Reel não promete mais do que o Cloud Run deixa passar", ttl_store.media_specs()["reel"]["max_video_bytes"] <= 31 * 2 ** 20)
+read, real_blobs = [], main._blobs
+main._blobs = lambda *a, **k: read.append(1) or real_blobs(*a, **k)
+codes = [publish(secret(), "reel", images=1, file=film).status_code, publish(secret(), "instagram", images=1).status_code]
+check("sem pagamento, nem lê os arquivos: a memória é de todo mundo", codes == [402, 402] and not read, codes)
+main._blobs = real_blobs
 check("nenhuma página que rode script de fora", all(client.get(p).status_code == 404 for p in ("/docs", "/redoc", "/openapi.json")))
-check("uma pessoa sozinha não gasta a cota do dia do Instagram", orders.MAX_REFUNDS * orders.MAX_TRIES * 10 <= 300)
+s, n = bought(ANA), len(CONTAINERS)
+publish(s, "instagram", images=10, tagged="amiga", collaborators="conta_ruim")     # o álbum é recusado, e ele tenta sem ela
+check("uma pessoa sozinha não gasta a cota do dia do Instagram",
+      (orders.MAX_REFUNDS + 1) * orders.MAX_TRIES * (len(CONTAINERS) - n) <= 400, len(CONTAINERS) - n)
 matrix = lambda file: publish(basic(ADMIN), "universal", images=1, file=file, blocks="oi")  # noqa: E731
 for mime in ("text/html", "image/svg+xml", "application/xhtml+xml", "application/octet-stream"):
     evil = ("foto.jpg", b"<script>alert(1)</script>", mime)

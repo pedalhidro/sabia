@@ -10,7 +10,8 @@ Pagar abre um dimdim de mentira; o anúncio "publicado" não sai daqui. A senha 
 
     curl -d net=telegram -d how=timeout_after http://127.0.0.1:8080/__fake
         net: instagram, telegram, whapi, calendar · how: ok, refuse, timeout_before, timeout_after,
-        500_after, refuse_after (Instagram: diz que recusou, e publicou), gone (só ao apagar)
+        500_after, refuse_after (Instagram: diz que recusou, e publicou), gone (só ao apagar, em
+        telegram e calendar)
     curl -d relay=limit …   (o dimdim recusa os envios; também busy, timeout_before, timeout_after,
         error_after, ok)
     curl -d down=1 …        (a rede da moeda some; dimdim_down=1, o dimdim)

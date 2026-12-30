@@ -33,6 +33,6 @@ jobs:
       - name: deploy ph-composer
         run: |
           gcloud run deploy ph-composer --source . --project pedal-hidrografico --region southamerica-east1 --quiet \
-            --concurrency 20 --memory 1Gi
+            --concurrency 10 --memory 1Gi
           # uma volta de versão feita no console prende o tráfego nela: sem isto, nada novo entra no ar
           gcloud run services update-traffic ph-composer --to-latest --project pedal-hidrografico --region southamerica-east1 --quiet

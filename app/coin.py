@@ -32,8 +32,10 @@ NAME, VERSION = "Hidroreais", "1"
 CONFIRM = 3             # blocos (5 s cada) por cima antes de acreditar num pagamento
 SPAN = 9000             # blocos por pergunta: o nó reserva só lê 10 mil por vez
 OVERLAP = 8000          # blocos (11 h) relidos a cada olhada: um nó às vezes responde "nada" sem avisar
+ALONE = 50_000          # …e 3 dias, enquanto só um nó responde: ele pode ficar minutos dizendo "nada"
 MIN_VALUE = COIN        # menos de 1 hidroreal é poeira e nem entra na lista
 SAVE_EVERY = 10_000     # blocos (umas 14 h) sem pagamento novo antes de gravar até onde já olhou
+LATE = 20               # blocos (100 s) atrás dos outros: daí pra trás um nó não conta
 
 
 class Trouble(Exception):
@@ -176,13 +178,30 @@ def _ask(nodes: List[str], method: str, *params):
     raise Trouble(SILENT, sure=refused)
 
 
-def _entries(where: dict) -> Tuple[List[dict], int]:
+def _awake() -> Tuple[int, List[str]]:
+    """(último bloco da rede, nós em dia com ela). Um nó que parou responde "nada", sem avisar, sobre os
+    blocos que não tem: não diz até onde a rede foi, nem que não houve pagamento."""
+    heads, now = {}, time.monotonic()
+    for url in sorted(setting("rpc"), key=lambda u: _slow.get(u, 0) > now):
+        if not heads or _slow.get(url, 0) <= now:
+            try:
+                heads[url] = int(_ask([url], "eth_blockNumber"), 16)
+            except Trouble:
+                pass
+    if not heads:
+        raise Trouble(SILENT)
+    top = max(heads.values())
+    _slow.update({url: now + 60 for url, head in heads.items() if head < top - LATE})
+    return top, [url for url, head in heads.items() if head >= top - LATE]
+
+
+def _entries(nodes: List[str], where: dict) -> Tuple[List[dict], int]:
     """Os registros de uma faixa de blocos, juntando o que CADA nó diz, e quantos nós responderam.
     Junta por transação, não por registro: dois nós podem dar posições diferentes pra mesma, e
     somar as duas inventaria um pagamento."""
     got: Dict[str, List[dict]] = {}
     heard, trouble, now = 0, None, time.monotonic()
-    for url in sorted(setting("rpc"), key=lambda u: _slow.get(u, 0) > now):
+    for url in sorted(nodes, key=lambda u: _slow.get(u, 0) > now):
         if heard and _slow.get(url, 0) > now:
             continue                       # travou há pouco: ninguém precisa esperar por ele de novo
         mine: Dict[str, List[dict]] = {}
@@ -342,14 +361,15 @@ def _look(seen: dict) -> bool:
 
     Depois de seen["next"] ninguém volta muito atrás, e um pagamento que ficasse lá estaria perdido.
     Por isso um bloco só conta como lido quando DOIS nós o mostraram, ou um só em duas olhadas."""
-    head = int(rpc("eth_blockNumber"), 16) - CONFIRM
-    start = max(seen["next"] - OVERLAP, setting("start_block"))
+    top, nodes = _awake()
+    head = top - CONFIRM
+    start = seen.pop("cut", 0) or max(seen["next"] - OVERLAP, setting("start_block"))
     span, until, found = SPAN, time.monotonic() + 25, False
     before = seen.get("last", 0)            # até onde a olhada anterior chegou
     while start <= head and time.monotonic() < until:
         end = min(start + span - 1, head)
         try:
-            entries, heard = _entries({
+            entries, heard = _entries(nodes, {
                 "address": setting("token"), "fromBlock": hex(start), "toBlock": hex(end),
                 "topics": [TRANSFER, None, "0x" + _word(account()).hex()]})
         except Trouble as exc:
@@ -365,10 +385,12 @@ def _look(seen: dict) -> bool:
             if pid not in seen["payments"] and int(entry["data"], 16) >= MIN_VALUE:
                 seen["payments"][pid] = _payment(entry, n)
                 found = True
-        read = end + 1 if heard > 1 else min(end + 1, before)
-        if start <= seen["next"] < read:
+        read = end + 1 if heard > 1 else min(end + 1, before, head - ALONE)
+        if start <= max(seen["next"], setting("start_block")) < read:   # ele pode ter subido no arquivo
             seen["next"] = read
         start = seen["last"] = end + 1
+    if start <= head:
+        seen["cut"] = start                 # faltou tempo (nós lentos): a próxima olhada continua daqui
     return found
 
 

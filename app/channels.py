@@ -33,7 +33,7 @@ from email.message import EmailMessage
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from config import Config
-from instagram import PublishError, Unsure, nothing, publish_reel
+from instagram import PublishError, Unsure, delete_media, nothing, publish_reel
 
 WHAPI_BASE = "https://gate.whapi.cloud"
 
@@ -95,6 +95,7 @@ def delete(channel: str, provider_id: str) -> dict:
         "mastodon": delete_mastodon,
         "whatsapp": delete_whatsapp,
         "gcal": delete_gcal,
+        "reel": delete_media,          # mesmo DELETE /{media-id} da foto do Instagram
     }
     fn = fns.get(channel)
     if fn is None:
@@ -156,7 +157,8 @@ def delete_gcal(event_id: str) -> dict:
         if exc.code == 410:
             raise
         # aqui 404 é também "você não vê esta agenda"
-        raise PublishError("A Agenda não achou o evento. Ela está compartilhada com a conta do sabiá?") from exc
+        raise PublishError("A Agenda não achou o evento. Ela ainda está compartilhada com o sabiá? "
+                           "Fale com quem cuida dele.") from exc
     return {"deleted": True, "dry_run": False}
 
 

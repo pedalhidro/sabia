@@ -79,6 +79,8 @@ def fake_urlopen(req, *a, **kw):
             r = _Resp(b"")          # events.delete responde 204 sem corpo
             r.status = 204
             return r
+        if "graph.facebook.com" in url or "graph.instagram.com" in url:
+            return _json({"success": True})     # DELETE /{media-id} (foto ou Reel)
     if "whapi" in url:
         return _json({"sent": True, "message": {"id": "wa-1"}})
     if "api.telegram.org" in url:
@@ -522,6 +524,13 @@ iri = client.get("/api/announcements", params={"channel": "gcal"}).json()[0]["ir
 r = delete_ann(iri)
 check("gcal: DELETE /events (204 sem corpo)", r.status_code == 200
       and any("/events/ev1" in u for u, _ in CALLS), r.text[:120])
+
+# reel: sai pelo mesmo DELETE /{media-id} da foto do Instagram (não é "não suporta apagar")
+r = publish("reel", text="Reel pra apagar", images=1, mime="video/mp4")
+iri = client.get("/api/announcements", params={"channel": "reel"}).json()[0]["iri"]
+r = delete_ann(iri)
+check("reel: quem cuida apaga pelo DELETE do Instagram", r.status_code == 200 and r.json()["ok"]
+      and (rdflib.URIRef(iri), None, None) not in dataset(), r.text[:150])
 
 # >24h → 403 e o registro FICA
 ttl_store.add_channel_announcement("telegram", "velho", text="anúncio antigo",
