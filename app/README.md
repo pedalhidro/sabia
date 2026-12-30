@@ -101,9 +101,15 @@ quem publicou cada anúncio em `authors/…`.
 2. `scripts/cobranca.sh --dry-run` mostra o que vai fazer; `scripts/cobranca.sh preparar` faz:
    conta de serviço própria, bucket privado, carteira e senhas no Secret Manager. Siga o que ele
    pedir no fim (Agenda, robô, dimdim, guardar a senha).
-3. Se os hidroreais vão mudar de rede, faça isso **antes**, com a conta do sabiá na lista de quem
-   muda (nome "sabiá"), e troque `chain`, `token`, `memos`, `rpc` e `start_block` juntos. Um
-   pedido vale só na rede em que foi pago.
+3. Se os hidroreais vão mudar de rede, mude **antes** de cobrar: um pedido vale só na rede em que
+   foi pago. A conta do sabiá é a que o passo 2 mostrou.
+   - No `npm run move:coins` do hidroreais, ela vai junto e ganha nome:
+     `ALSO_HOLDERS=0xCONTA RENAME='{"0xCONTA":"sabiá"}'`. Sem nome, quem for pagar vê só o endereço.
+   - No `server/.env.gnosis` de lá, `RELAY_LIMITS={"0xCONTA": 100}`: 20 envios por dia, o normal,
+     são os presentes de só 4 anúncios.
+   - Aqui, `scripts/cobranca.sh rede ../hidroreais/deployments/100.json https://<servidor novo>` troca
+     de uma vez tudo que depende da rede. Publique, e cadastre a conta no dimdim novo (o `preparar`
+     mostra o comando).
 4. `scripts/cobranca.sh conferir` sem nenhum ✗.
 5. Troque o `mode` pra `"pago"`.
 

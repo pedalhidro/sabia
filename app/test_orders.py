@@ -210,11 +210,17 @@ world.wrong_token = True
 r = client.get("/api/order", headers={"X-Order": secret()})
 check("moeda que não confere com a rede: não mostra como pagar", r.status_code == 409 and "não confere" in r.text, r.text)
 world.wrong_token = False
-world.other_dimdim = True
+for about, why in (({"chainId": 1}, "outra rede"), ({"token": STRANGER}, "não é a que o dimdim usa")):
+    world.about = about
+    forget()
+    r = client.get("/api/order", headers={"X-Order": secret()})
+    check(f"mudaram a rede só pela metade ({why}): não recebe", r.status_code == 409 and why in r.text, r.text)
+    r = client.get("/api/orders", headers=basic(ADMIN))
+    check("…e quem cuida vê o motivo, com a lista", r.status_code == 200 and why in r.json()["closed"] and "payments" in r.json(), r.text)
+world.about = {"token": coin.setting("token").upper().replace("0X", "0x")}
 forget()
-r = client.get("/api/order", headers={"X-Order": secret()})
-check("dimdim de outra rede (trocaram a rede e esqueceram a api): não recebe", r.status_code == 409 and "outra rede" in r.text, r.text)
-world.other_dimdim, world.dimdim_down = False, True
+check("a mesma moeda, escrita com outras maiúsculas: vale", client.get("/api/orders", headers=basic(ADMIN)).json()["closed"] == "")
+world.about, world.dimdim_down = {}, True
 forget()
 r = client.get("/api/order", headers={"X-Order": secret()})
 check("dimdim fora do ar: não recebe, e diz por quê", r.status_code == 409 and "O dimdim não respondeu" in r.text, r.text)

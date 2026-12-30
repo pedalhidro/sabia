@@ -217,7 +217,12 @@ def order_list(request: Request) -> JSONResponse:
     access.need(request, "keeper")
     if coin.problem():
         raise Refused(f"A cobrança não está configurada: {coin.problem()}.")
-    return JSONResponse({"account": coin.account(), "balance": coin.text(coin.balance()),
+    try:
+        coin.check()
+        closed = ""
+    except coin.Closed as exc:         # quem cuida vê a lista mesmo assim: pode precisar devolver
+        closed = str(exc)
+    return JSONResponse({"account": coin.account(), "balance": coin.text(coin.balance()), "closed": closed,
                          "payments": orders.listing()}, headers={"Cache-Control": "no-store"})
 
 

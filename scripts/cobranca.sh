@@ -5,6 +5,10 @@
 #   scripts/cobranca.sh --dry-run   mostra os comandos, não muda nada
 #   scripts/cobranca.sh preparar    cria o que falta, liga no serviço e confere
 #   scripts/cobranca.sh conferir    só confere
+#   scripts/cobranca.sh rede ARQUIVO DIMDIM
+#                                   os hidroreais mudaram de rede: copia pra app/hidroreais.json o
+#                                   que está no deployments/100.json deles e o endereço do servidor
+#                                   novo do dimdim. Só escreve no arquivo; confira e publique
 #
 # Precisa desta versão do sabiá já no ar, e do gcloud logado como dono do projeto. Cria:
 #   - uma conta de serviço só do sabiá. A de hoje é a padrão do projeto, dividida com outros
@@ -26,19 +30,21 @@ WALLET="sabia-wallet-key"
 ADMIN="sabia-admin-password"
 BOT="sabia-app-password"              # o robô (pedalbot) já lê este
 
-API="$(python3 -c 'import json; print(json.load(open("app/hidroreais.json"))["api"])')"   # dimdim
+setting() { python3 -c 'import json, sys; print(json.load(open("app/hidroreais.json"))[sys.argv[1]])' "$1"; }
+API="$(setting api)"                  # o servidor do dimdim
+# o secret com a senha de administração dele (hidroreais, deploy/cloudrun.sh)
+DIMDIM_ADMIN="admin-token"; [ "$(setting chain)" != 100 ] || DIMDIM_ADMIN="gnosis-admin-token"
 account="0xENDERECO"                  # a conta do sabiá; quem descobre é o conferir
 
+usage() { sed -n '2,/^set /p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 2; }
 DRY=""
-CMD="preparar"
-for arg in "$@"; do
-  case "$arg" in
-    --dry-run) DRY=1 ;;
-    preparar|conferir) CMD="$arg" ;;
-    *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
-  esac
-done
-[ $# -gt 0 ] || { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+CMD=""
+case "${1:-}" in
+  --dry-run) DRY=1; CMD="preparar" ;;
+  preparar|conferir) CMD="$1" ;;
+  rede) [ $# -eq 3 ] || usage; CMD="rede" ;;
+  *) usage ;;
+esac
 
 g() { gcloud "$@" --project="$PROJECT" --quiet; }
 # Em --dry-run só mostra (em stderr: a saída dos comandos é calada).
@@ -141,6 +147,10 @@ conferir() {
   [ -n "$account" ] || die "o sabiá não abriu os pagamentos: $(json 'd.get("error")' <<<"$said")"
   echo "✓ conta do sabiá: $account, com $(json 'd["balance"]' <<<"$said") hidroreais"
 
+  # a moeda, os recados e o dimdim configurados são mesmo os que estão na rede?
+  said="$(json 'd.get("closed", "a versão no ar ainda não confere a moeda: publique esta")' <<<"$said")"
+  if [ -z "$said" ]; then echo "✓ a moeda e o dimdim conferem com a rede"; else echo "✗ $said"; fi
+
   who="$(curl -sS "$API/directory" | json "[m.get('name') or '' for m in d if m['address'].lower() == '$account'.lower()]" || true)"
   case "$who" in
     "[]"|"") echo "✗ ela ainda não está no dimdim ($API): cadastre antes de cobrar" ;;
@@ -160,6 +170,29 @@ conferir() {
   echo "· modo no ar: $(json 'd["access"]["mode"]' <<<"$said") $(json 'd["access"]["closed"]' <<<"$said")"
 }
 
+# Troca valor por valor, sem mexer no resto do arquivo.
+rede() {
+  python3 - "$1" "$2" <<'PY'
+import json, re, sys
+new, path = json.load(open(sys.argv[1])), "app/hidroreais.json"
+nodes = {100: ["https://rpc.gnosischain.com", "https://gnosis-rpc.publicnode.com"],
+         10200: ["https://rpc.chiadochain.net", "https://gnosis-chiado-rpc.publicnode.com"]}
+if not sys.argv[2].startswith("https://"):
+    sys.exit("ERRO: o endereço do dimdim começa com https://")
+if "memos" not in new:
+    sys.exit("ERRO: essa rede não tem o contrato de recados (memos): sem ele o sabiá não sabe de quem é o pagamento")
+text = open(path, encoding="utf-8").read()
+for name, value in {"chain": new["chainId"], "token": new["token"]["address"], "memos": new["memos"],
+                    "start_block": new["startBlock"], "rpc": nodes[new["chainId"]], "api": sys.argv[2].rstrip("/")}.items():
+    text, n = re.subn(rf'^(  "{name}": ).*?(,?)$', lambda m: m[1] + json.dumps(value) + m[2], text, flags=re.M)
+    assert n == 1, name
+json.loads(text)
+open(path, "w", encoding="utf-8").write(text)
+PY
+  git --no-pager diff -- app/hidroreais.json
+}
+
+if [ "$CMD" = rede ]; then rede "$2" "$3"; exit; fi
 "$CMD"
 [ "$CMD" = conferir ] || { echo; [ -n "$DRY" ] || conferir; cat <<E
 
@@ -171,7 +204,7 @@ Falta, à mão, nesta ordem:
       gcloud run services update ph-bot-webhook --project=$PROJECT --region=$REGION --update-labels=senha=$(date +%s)
  3. dimdim: cadastre a conta do sabiá, se o ✗ acima diz que ela não está lá.
       curl -X POST $API/admin/members -H 'content-type: application/json' -d '{"address":"$account"}' \\
-        -H "Authorization: Bearer \$(gcloud secrets versions access latest --secret=admin-token --project=$PROJECT)"
+        -H "Authorization: Bearer \$(gcloud secrets versions access latest --secret=$DIMDIM_ADMIN --project=$PROJECT)"
  4. Guarde a senha de quem cuida num gerenciador de senhas:
       gcloud secrets versions access latest --secret=$ADMIN --project=$PROJECT
  5. Confira (scripts/cobranca.sh conferir) e só então troque o "mode" de app/hidroreais.json pra "pago".

@@ -220,6 +220,8 @@ def check() -> None:
         about = _dimdim("/config")
         if not isinstance(about, dict) or about.get("chainId") != setting("chain"):
             raise Closed("Publicar está fechado: o dimdim configurado (api) é de outra rede.")
+        if str(about.get("token") or setting("token")).lower() != setting("token").lower():
+            raise Closed("Publicar está fechado: a moeda configurada não é a que o dimdim usa.")
         if not member(account()):
             raise Closed("Publicar está fechado: a conta do sabiá ainda não está no dimdim.")
     except Trouble as exc:
