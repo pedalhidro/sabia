@@ -1,7 +1,8 @@
-/* Publicar com pedido. Quem paga em hidroreais publica o anúncio uma vez em cada rede e, com ele no
-   ar, presenteia gente da comunidade; quem cuida do sabiá entra com a senha e publica direto. Quem
-   decide é sempre o servidor (app/orders.py, app/access.py): aqui moram a faixa embaixo do título, a
-   folha "Meu anúncio", o segredo do pedido e o acerto das abas das redes com a universal.
+/* Publicar com pedido. Quem paga em hidroreais tem 24 horas, contadas de quando o pagamento aparece, pra
+   publicar o anúncio (uma publicação por vez em cada rede: dá pra apagar e publicar de novo) e, com ele
+   no ar, uma semana pra presentear gente da comunidade; quem cuida do sabiá entra com a senha e publica
+   direto. Quem decide é sempre o servidor (app/orders.py, app/access.py): aqui moram a faixa embaixo do
+   título, a folha "Meu anúncio", o segredo do pedido e o acerto das abas das redes com a universal.
 
    O SEGREDO manda no pedido. Nasce aqui, com a primeira letra escrita, mora no localStorage e só viaja no
    cabeçalho X-Order: nunca num formulário, num log ou num endereço que o servidor veja. Um segredo nunca é
@@ -37,6 +38,7 @@ const Pedido = (() => {
   let recado = null;         // {texto, ruim, de}: o que a última ação respondeu, e o pedido daquela hora
   let ocupado = false, abrindo = false, pronto = false, semLugar = false, naoCoube = "";
   let desde = 0, mexido = 0, relogio = 0, vez = 0, valeu = 0;
+  let viu = 0, tique = 0, vencia = false, fechava = false;     // os prazos: quando o pedido chegou, e como estavam
 
   // ── o que fica no aparelho ───────────────────────────────────────────────────────────────
   // Com os cookies bloqueados o Safari lança só de encostar no localStorage.
@@ -158,13 +160,16 @@ const Pedido = (() => {
       erro = j.error;
       if (!j.mudo && !(P && P.paid)) P = null;          // sem certeza, nada de mostrar como pagar
     }
-    pinta(); agenda();
+    pinta(); agenda(); esperaPrazo();
     return !j.mudo;
   }
+  // O pedido como veio, pra saber se mudou. A hora do servidor (now) vem outra em cada resposta, e não conta.
+  const retrato = j => JSON.stringify(j, (k, v) => k === "now" ? undefined : v);
   function aceita(j, n = ++vez){
-    if (recado && recado.de && recado.de !== JSON.stringify(j)) recado = null;      // era sobre como estava antes
+    if (recado && recado.de && recado.de !== retrato(j)) recado = null;      // era sobre como estava antes
     if (j.paid && !(P && P.paid)) mexido = Date.now();
-    valeu = n; P = j; erro = "";
+    valeu = n; P = j; erro = ""; viu = Date.now();
+    vencia = venceu(); fechava = passou(); esperaPrazo();
     P.gifts.to.forEach(x => escolhidas.delete(x.address));
     if (P.paid) pagou(P);
     // apagado, e não por este aparelho: pode ter sido quem cuida do sabiá. Só volta se a pessoa marcar.
@@ -178,7 +183,8 @@ const Pedido = (() => {
   const PAGO = "pago, falta publicar", noArEm = n => `no ar em ${n} ${n === 1 ? "rede" : "redes"}`;
   function pagou(p, s = segredo){
     const st = Object.values(p.channels).map(c => c.st), n = st.filter(x => x === "sent").length, sobra = p.gifts.open ? p.gifts.people - p.gifts.to.length : 0;
-    const como = p.returned ? "devolvido" : n ? noArEm(n) + (sobra > 0 ? `, dá pra presentear ${pessoas(sobra)}` : "") : st.includes("deleted") ? "apagado" : PAGO;
+    const como = p.returned ? "devolvido" : n ? noArEm(n) + (sobra > 0 ? `, dá pra presentear ${pessoas(sobra)}` : "") : st.includes("deleted") ? "apagado"
+      : p.over ? "pago, o prazo de publicar acabou" : PAGO;
     if (ficha(s).como !== como) anota({ pago: true, codigo: p.code, como }, s);
   }
   // Uma mudança no pedido. A resposta já é o pedido novo; na recusa (e ao apagar) olha de novo, porque
@@ -186,16 +192,16 @@ const Pedido = (() => {
   async function muda(rota, campos = {}){
     if (ocupado) return;
     ocupado = true; recado = null; pinta();
-    const antes = JSON.stringify(P), manda = chama(rota, forma(campos));
+    const antes = retrato(P), manda = chama(rota, forma(campos));
     // a resposta pode se perder com tudo já feito: de 10 em 10 s, quem conta é o pedido
     let j;
     do j = await Promise.race([manda, dorme(10000)]);
-    while (!j && (await olha(), !P || JSON.stringify(P) === antes || movendo()));
+    while (!j && (await olha(), !P || retrato(P) === antes || movendo()));
     j = j || { mudo: true };
     anota({ mandou: Date.now() });
     if (j.code) aceita(j); else await olha();
     ocupado = false; acabou();
-    const de = JSON.stringify(P);
+    const de = retrato(P);
     // com a resposta perdida, ou o dimdim demorando, pode ter dado certo assim mesmo: aí o pedido já mostra
     const foi = x => !!x && x.st === "done", deu = P && de !== antes && (j.mudo
       || (rota.endsWith("gifts") && !escolhidas.size && P.gifts.to.every(foi))
@@ -270,6 +276,64 @@ const Pedido = (() => {
   const titulo = k => temTitulo(k) ? $(`f-${k}-title`).value : "";
   const corpo = k => $(k === "instagram" ? "caption" : `f-${k}-text`).value;
   const texto = k => [titulo(k), corpo(k)].filter(Boolean).join(" · ");
+
+  // ── os prazos ────────────────────────────────────────────────────────────────────────────
+  // As 24 horas de publicar e a semana de presentear correm no relógio do servidor: ele manda a hora dele
+  // (now) junto com o pedido, e daí em diante conta o tempo que passou neste aparelho. Um pedido pago antes
+  // de haver prazo vem sem until, e segue como era.
+  const la = () => (P.now || viu / 1000) + (Date.now() - viu) / 1000;
+  const horas = () => +acesso().hours || 24;
+  const semana = () => { const d = +acesso().gift_days || 7; return d === 7 ? "uma semana" : `${d} dias`; };
+  const comPrazo = () => !!P && P.paid && !P.returned && P.until != null;
+  const venceu = () => comPrazo() && (P.over || la() >= P.until);            // acabaram as 24 horas
+  const passou = () => !!P && P.paid && !P.returned && P.gifts.until != null && la() >= P.gifts.until;      // acabou a semana
+  // …e é por isso que não dá mais pra presentear (se o anúncio foi apagado, o motivo que vale é esse)
+  const semDar = () => passou() && (P.gifts.open || /^O prazo/.test(P.gifts.why || ""));
+  const umVale = () => !P || !P.paid || P.until != null ? `Um pagamento vale ${horas()} horas: uma publicação por vez em cada rede.`
+    : "Um pagamento vale uma publicação em cada rede.";
+  function prazoPublicar(){
+    if (!comPrazo()) return "";
+    if (venceu()) return `As ${horas()} horas deste pedido acabaram.${redesEm("sent").length ? " O que está no ar continua no ar." : ""} Pra publicar outra vez, faça outro pedido.`;
+    const s = P.until - la(), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+    return s < 60 ? "Menos de um minuto pra publicar." : `Você tem mais ${h ? `${h} h e ` : ""}${m} min pra publicar, apagar e publicar de novo.`;
+  }
+  function prazoDar(){
+    if (!P || P.gifts.until == null || passou()) return "";
+    // dias E horas, sem arredondar pra cima: logo depois de ir pro ar são "6 dias e 23 h", não "6 dias"
+    // (parece um dia perdido) nem "7 dias" (prometeria tempo que não há)
+    const s = P.gifts.until - la(), d = Math.floor(s / 86400), h = Math.floor(s / 3600), r = h % 24;
+    const dias = `${d} ${d === 1 ? "dia" : "dias"}`;
+    return `${d && r ? `Faltam ${dias} e ${r} h` : d > 1 ? `Faltam ${dias}` : d ? "Falta 1 dia" : h > 1 ? `Faltam ${h} h` : h ? "Falta 1 h" : "Falta menos de uma hora"} pra escolher quem ganha.`;
+  }
+  // As duas linhas de prazo são pintadas à parte: mudam sozinhas, e o resto da folha não pode ser refeito
+  // por causa delas (a busca perderia o teclado).
+  function pintaPrazo(){
+    for (const [id, diz] of [["pd-prazo", prazoPublicar], ["pd-dar", prazoDar]]){
+      const el = $(id), v = el && diz();
+      if (el && el.textContent !== v) el.textContent = v;
+      if (el) el.classList.toggle("fim", id === "pd-prazo" && venceu());
+    }
+    // quem ouve a tela não precisa da conta a cada minuto, mas precisa saber do fim
+    const fim = $("pd-prazo"), perto = comPrazo() && (venceu() || P.until - la() < 90) ? "polite" : "off";
+    if (fim && fim.getAttribute("aria-live") !== perto) fim.setAttribute("aria-live", perto);
+  }
+  // De 30 em 30 s (ou antes, na virada do minuto), e de segundo em segundo no último minuto. Quando um prazo
+  // acaba com a página aberta, ela já se pinta sem os botões e pergunta uma vez ao servidor, que é quem decide.
+  function esperaPrazo(){
+    clearTimeout(tique);
+    if (document.hidden || quem() !== "paga" || !P || !P.paid || P.returned) return;
+    const faltam = [comPrazo() && !venceu() && P.until - la(), P.gifts.until != null && !passou() && P.gifts.until - la()].filter(x => x !== false);
+    if (!faltam.length) return;
+    const s = Math.min(...faltam);
+    tique = setTimeout(bate, s > 60 ? Math.max(Math.min(30, s - 60, s % 60 + .05) * 1000, 250) : 1000);
+  }
+  function bate(){
+    if (!P) return;
+    const v = venceu(), f = passou(), virou = v !== vencia || f !== fechava;
+    vencia = v; fechava = f;
+    if (virou){ pinta(); if (!rodando) olha(); } else pintaPrazo();
+    esperaPrazo();
+  }
 
   // ── as abas das redes acompanham a universal ─────────────────────────────────────────────
   // Uma aba em poucas letras, em duas partes: t, o título com o texto; i, as imagens, cada uma com a
@@ -407,17 +471,17 @@ const Pedido = (() => {
   // Por que o anúncio não pode ir pra esta rede agora ("" = pode).
   const problema = k => ligada(k) ? (entrave(k) || { msg: "" }).msg : "Esta rede não está ligada no sabiá.";
   const parada = k => ["free", "deleted", "failed"].includes(estado(k));       // nem no ar, nem a caminho, nem em dúvida
-  const esgotou = k => canal(k).again === false;
+  const esgotou = k => venceu() || canal(k).again === false;         // sem mais vez nesta rede, ou acabaram as 24 horas
   // Quem cuida do sabiá devolveu a vez desta rede (só aí a recusa vem sem motivo): o anúncio de antes pode
   // ainda estar lá.
-  const solta = k => estado(k) === "failed" && !canal(k).why;
+  const solta = k => estado(k) === "failed" && !canal(k).why && !esgotou(k);
   const falhou = k => parada(k) && !solta(k) && !esgotou(k) && (!!falhas[k] || estado(k) === "failed");
   // Pronta pra sair: nunca foi, ou foi apagada e ainda pode sair corrigida.
   const nova = k => parada(k) && !esgotou(k) && !falhas[k] && estado(k) !== "failed";
   // As redes da folha: as que já têm história neste pedido, as sociais, e as outras quando a pessoa pôs
   // nelas o que só elas pedem (o vídeo do Reel, a data da Agenda).
-  const redes = () => allPub().filter(k => canal(k).st || falhas[k] || (ligada(k)
-    && (k === "reel" ? ST.reel.files.length : k === "gcal" ? $("f-gcal-start").value : SOCIAL.includes(k) || !problema(k))));
+  const redes = () => allPub().filter(k => canal(k).st || (!venceu() && (falhas[k] || (ligada(k)
+    && (k === "reel" ? ST.reel.files.length : k === "gcal" ? $("f-gcal-start").value : SOCIAL.includes(k) || !problema(k))))));
   const marcada = k => so ? k === so : !fora.has(k);
   const vai = k => nova(k) && marcada(k) && !problema(k);
   // Ainda há o que publicar com este pedido?
@@ -433,7 +497,7 @@ const Pedido = (() => {
     await olha();                              // o modo pode ter mudado, e outra aba pode ter publicado
     ocupado = false; pinta();
     lista = allPub().filter(k => lista.includes(k) && parada(k));
-    if (erro || quem() !== "paga" || andando() || !lista.length) return;
+    if (erro || quem() !== "paga" || andando() || !lista.length || venceu()) return;
     const r = await oMesmo();
     if (r === 1){ outro(); return abreFolha("anuncio"); }
     if (!r) return;
@@ -448,7 +512,7 @@ const Pedido = (() => {
                 deste: Object.fromEntries(Rascunho.SO_DESTE.map(id => [id, $(id).value])) });
         if (await enviando(k, () => envia(k))){ foram.push(k); if (!DRY) postou(k); }
         else if (k === "instagram") break;
-        if (quem() !== "paga") break;
+        if (quem() !== "paga" || venceu()) break;      // as que ainda esperavam a vez não saem mais
       }
     } catch (e) { console.error(e); recado = { texto: `Deu um erro nesta página: ${e.message}`, ruim: true }; }
     pagina.inert = false; rodando = so = ""; naFila = [];
@@ -462,7 +526,9 @@ const Pedido = (() => {
   // perder (o Reel passa do tempo da Cloudflare, a internet cai), com a publicação andando ou já pronta:
   // quem conta é o pedido.
   async function envia(k){
-    const fd = await chForm(k), antes = JSON.stringify(canal(k)), mexeu = () => JSON.stringify(canal(k)) !== antes;
+    // again e left não contam: mudam sozinhos quando as 24 horas acabam, sem a rede ter feito nada
+    const cara = () => JSON.stringify(["st", "url", "iri", "why"].map(c => canal(k)[c]));
+    const fd = await chForm(k), antes = cara(), mexeu = () => cara() !== antes;
     fd.set("is_posted", "true"); fd.append("confirm", "true");
     let j = null, calma = 0;
     const manda = chama("/api/publish", fd, { "X-Order": segredo }).then(r => { j = r; });
@@ -475,7 +541,8 @@ const Pedido = (() => {
     if (j && j.warning) recado = { texto: [recado && recado.texto, j.warning].filter(Boolean).join(" ") };
     // A recusa da rede está no pedido; as outras, só aqui. Recarregar resolve quando o iPhone perdeu as
     // imagens com a página parada: as do aparelho voltam.
-    if (j && !j.ok && !mexeu() && canal(k).why !== j.error)
+    if (j && j.over) recado = { ruim: true, texto: j.error };       // as 24 horas acabaram bem na hora: não é defeito desta rede
+    else if (j && !j.ok && !mexeu() && canal(k).why !== j.error)
       falhas[k] = j.mudo ? "O anúncio não chegou no sabiá. Se repetir, recarregue a página." : j.error;
     return estado(k) === "sent";
   }
@@ -488,7 +555,7 @@ const Pedido = (() => {
     const noAr = redesEm("sent"), { saiu = {}, mesmo = {}, nome } = ficha(), mudou = noAr.some(k => !igual(k, saiu[k]) && !igual(k, mesmo[k]));
     if (!mudou && !jaFoi) return 3;
     const r = await pergunta("É outro anúncio?", [`“${nome || "O anterior"}” já saiu${mudou ? ", e o que está na página agora é diferente" : ""}.`, ...falta(),
-      `Um pagamento vale uma publicação em cada rede: outro anúncio custa mais ${hr(acesso().price)}.`,
+      P.until != null ? `${umVale()} Outro anúncio custa mais ${hr(acesso().price)}.` : `Um pagamento vale uma publicação em cada rede: outro anúncio custa mais ${hr(acesso().price)}.`,
       deste().length && "Se for outro, a data, o local e as contas deste saem da página."].filter(Boolean).join(" "), "É outro anúncio", "É o mesmo", "Voltar");
     if (r === 2) anota({ mesmo: Object.fromEntries(noAr.map(k => [k, versao(k)])) });
     return r;
@@ -526,9 +593,10 @@ const Pedido = (() => {
         nao.length && `O anúncio não saiu ${em(nao)}.`,
         soltas.length && `Dá pra publicar de novo ${em(soltas)}.`,
         tirado.length && `O anúncio foi apagado ${em(tirado)}. ${NAO_FUI}`,
-        novas.length ? `Falta publicar ${em(novas)}.` : !Object.keys(P.channels).length && "Falta publicar.",
+        novas.length ? `Falta publicar ${em(novas)}.` : !Object.keys(P.channels).length && !venceu() && "Falta publicar.",
+        venceu() && P.refundable && `Você ainda pode pegar os ${t(P.price)} de volta.`,
         indo && (indo === 1 ? "Falta chegar 1 presente." : `Faltam chegar ${indo} presentes.`),
-        g.open && n > 0 && `Dá pra presentear ${g.to.length ? "mais " : ""}${pessoas(n)}.`,
+        g.open && !semDar() && n > 0 && `Dá pra presentear ${g.to.length ? "mais " : ""}${pessoas(n)}.`,
         nunca.length && `O anúncio não saiu ${em(nunca)}, e não dá pra tentar mais.`);
     }
     return frases.filter(Boolean);
@@ -544,7 +612,7 @@ const Pedido = (() => {
       || (demora() ? `${SUMIU}.` : foiPagar() ? "Esperando o pagamento." : `Falta pagar ${hr(P.price)}.`);
     if (andando()) return fazendo(andando()) + "…";
     return foram && !l.length ? `Pronto: ${noArEm(foram)}.`
-      : [foram ? `N${noArEm(foram).slice(1)}.` : redesEm("deleted").length ? "Anúncio apagado." : "Pagamento recebido.", l[0]].filter(Boolean).join(" ");
+      : [foram ? `N${noArEm(foram).slice(1)}.` : venceu() ? `As ${horas()} horas deste pedido acabaram.` : redesEm("deleted").length ? "Anúncio apagado." : "Pagamento recebido.", l[0]].filter(Boolean).join(" ");
   }
 
   const bt = (faz, rotulo, { k = "", cls = "pd-bt", off = false, diz = "" } = {}) =>
@@ -579,6 +647,7 @@ const Pedido = (() => {
       pe: grande("novo", "Fazer o meu anúncio") + bt("eMeu", "O link é meu, continuar"),
     };
     const v = t(P ? P.price : acesso().price), nada = Rascunho.vazio(), l = nada ? [] : redes(), mais = verMais();
+    const dar = P ? P.gifts : { each: acesso().gift_each, people: acesso().gift_people };
     const vao = l.filter(vai), ruins = l.filter(k => marcada(k) && problema(k)), parado = velhos.findIndex(f => f.como === PAGO);
     const da = pronto && P && !P.trouble && safeHref(P.pay), mesa = da && naMesa();
     const pagar = (rotulo, cls) => `<a class="${cls}" data-faz="fuiPagar" data-f="pagar" href="${safeHref(P.pay)}" target="_blank" rel="noopener">${rotulo}</a>`;
@@ -588,8 +657,9 @@ const Pedido = (() => {
         ${verFaltam(Rascunho.faltam())}${naoCoube === "imagens"
         ? nota("Este navegador não guardou as imagens. Se a página recarregar, escolha elas de novo.")
         : naoCoube ? nota("Este navegador está sem espaço e não guardou o anúncio. Copie o texto antes de ir pagar: se a página recarregar, ele some.") : ""}
-        <p>${hr(v)} pagam uma publicação em cada rede. Depois de pagar, volte aqui, confira e toque em
-          <b>Publicar agora</b>. Se nada sair, você pode pegar os ${v} de volta.</p>
+        <p>${hr(v)} valem ${horas()} horas de sabiá: publique em todas as redes, apague e publique de novo se algo sair
+          errado. As ${horas()} horas começam quando o pagamento aparece aqui. Se nada sair, você pode pegar os ${v} de volta.</p>
+        <p>Com o anúncio no ar, você dá ${hr(t(dar.each))} a até ${pessoas(+dar.people)}, por conta do sabiá. Tem ${semana()} pra escolher.</p>
         ${acesso().test_coins ? `<p class="hint">Por enquanto, os hidroreais são de teste.</p>` : ""}
         ${nada ? `<p><b>Escreva o anúncio antes de pagar.</b> Assim você já vê o que vai sair em cada rede.</p>` : ""}
         ${vao.length ? `<h3>Vai sair em</h3><p class="pd-vao">${vao.map(k => `<span>${icone(k)} ${t(nome(k))}</span>`).join("")}</p>` : ""}
@@ -644,6 +714,7 @@ const Pedido = (() => {
     let diz = "", cor = "ruim", botoes = "";
     if (st === "preparing" || st === "sending"){ cor = ""; diz = `publicando…${k === "reel" ? " Vídeo leva até 3 minutos." : ""}`; }
     // se o sabiá caiu no meio de apagar, é pedindo de novo que resolve
+    else if (st === "deleting" && venceu()){ cor = ""; diz = `apagando…${rodando || ocupado ? "" : " Se não terminar, fale com quem cuida do sabiá."}`; }
     else if (st === "deleting"){ cor = ""; diz = "apagando…"; botoes = b("apaga", "Tentar de novo", { off: ocupado }); }
     else if (st === "sent"){
       const { saiu = {} } = ficha();
@@ -655,7 +726,8 @@ const Pedido = (() => {
     else if (st === "unknown"){
       diz = `Não sei se saiu. Olhe ${t(no(k))} e diga:`;
       botoes = b("acerta", "Saiu", { k: `${k} true` }) + b("acerta", "Não saiu", { k: `${k} false` })
-        + (redesEm("sent").length ? "" : `<small>Se disser que não saiu, você pode tentar de novo, mas os ${t(P.price)} não voltam mais.</small>`);
+        + (redesEm("sent").length ? "" : `<small>${venceu() ? `Se disser que não saiu, não dá pra tentar de novo, e os ${t(P.price)} não voltam mais.`
+          : `Se disser que não saiu, você pode tentar de novo, mas os ${t(P.price)} não voltam mais.`}</small>`);
     } else if (esgotou(k)) diz = `${st === "deleted" ? "apagado" : "✕ não saiu"}. Nesta rede não dá pra tentar mais. Se precisar, fale com quem cuida do sabiá.`;
     else if (solta(k)){ diz = "Quem cuida do sabiá liberou esta rede. Antes de publicar de novo, confira se o anúncio já não está lá."; botoes = b("repete", "Publicar de novo", { off: off || !!Rascunho.faltam() }); }
     else {
@@ -669,12 +741,12 @@ const Pedido = (() => {
 
   function verPublicar(){
     const l = redes(), novas = l.filter(vai), naoForam = l.filter(k => falhou(k) && !problema(k)), foram = redesEm("sent").length;
-    const agora = andando(), nada = Rascunho.vazio() && !Object.keys(P.channels).length;
+    const agora = andando(), nada = Rascunho.vazio() && !Object.keys(P.channels).length && !venceu();
     const faltam = !agora && (novas.length || naoForam.length || l.some(solta)) ? Rascunho.faltam() : 0;      // sem elas, nada sai
     // o Instagram não saiu e as outras ainda não foram: quem decide é a pessoa
     const duvida = estado("instagram") === "unknown", decide = !agora && !foram && novas.length > 0
       && (duvida || falhou("instagram") || (esgotou("instagram") && estado("instagram") === "failed"));
-    const presentear = P.gifts.open && P.gifts.to.length < P.gifts.people, resto = novas.join(" ");
+    const presentear = P.gifts.open && !semDar() && P.gifts.to.length < P.gifts.people, resto = novas.join(" ");
     const naLinha = redesEm("unknown").length || l.some(solta);      // o que falta resolver está na linha da rede
     const nenhuma = !foram && !novas.length && !naoForam.length && !naLinha && l.some(nova);     // tudo desmarcado, ou com algum problema
     let pe = "";
@@ -699,13 +771,27 @@ const Pedido = (() => {
         ${verMais()}`,
       fala: erro ? erro : rodando ? `${fazendo(rodando)}. Deixe esta página aberta até terminar.`
         : decide ? `${duvida ? "Não sei se o anúncio saiu no Instagram." : "O anúncio não saiu no Instagram."} As outras redes estão esperando você decidir.`
-        : nenhuma && !agora && !nada ? "Marque ou corrija pelo menos uma rede." : resumo(),
+        : nenhuma && !agora && !nada ? "Marque ou corrija pelo menos uma rede."
+        : venceu() && !foram && !agora ? falta()[0] || "" : resumo(),         // que as horas acabaram, a linha do prazo já diz
       ruim: !!erro, pe,
     };
   }
 
   function verPresentear(){
     const g = P.gifts, cada = hr(t(g.each)), sobra = g.people - g.to.length, n = escolhidas.size;
+    // a semana acabou: quem já foi escolhido ainda recebe, e ninguém mais entra
+    if (semDar()){
+      const indo = g.to.filter(x => x.st !== "done").length;
+      return {
+        miolo: `${verExtras()}<p>O prazo pra dar os presentes acabou. Era de ${semana()} depois do anúncio ir pro ar.</p>
+          ${g.to.length ? `<h3>Presentes</h3><div id="pd-dados"></div>` : ""}
+          ${indo ? `<p>${indo === 1 ? "Este presente já estava escolhido e ainda vai chegar." : "Estes presentes já estavam escolhidos e ainda vão chegar."}</p>` : ""}
+          ${verMais()}`,
+        depois: pintaGente,
+        fala: ocupado ? "Mandando os presentes…" : erro || resumo(), ruim: !!erro,
+        pe: g.to.some(insistir) ? grande("insistePresentes", "Tentar de novo", "", ocupado) : pende() ? "" : grande("novo", "Começar outro anúncio"),
+      };
+    }
     return {
       miolo: `
         ${verExtras()}
@@ -714,6 +800,7 @@ const Pedido = (() => {
         <div id="pd-dados"></div>
         ${sobra > 0 ? `${g.to.length ? `<h3>Dê ${cada} a mais ${pessoas(sobra)}</h3>`
             : `<p class="hint">Quem paga é o sabiá, não você. Dá pra escolher mais gente depois.</p>`}
+          ${g.until != null ? `<p class="pd-prazo" id="pd-dar"></p>` : ""}
           <input type="search" id="pd-busca" data-f="busca" placeholder="Buscar pelo nome" aria-label="Buscar pelo nome" autocomplete="off">
           <p id="pd-conta" aria-live="polite"></p><div id="pd-gente"></div>` : ""}`}
         ${verMais()}`,
@@ -755,9 +842,11 @@ const Pedido = (() => {
     const conta = `${n} de ${P.gifts.people}${nomes.length ? `: ${nomes.join(", ")}` : ""}${q ? `. Na busca: ${pessoas(l.length)}` : ""}`;
     if ($("pd-conta").textContent !== conta) $("pd-conta").textContent = conta;
   }
-  // Relida de vez em quando: quem acabou de entrar no dimdim também pode ganhar.
+  // Relida de vez em quando: quem acabou de entrar no dimdim também pode ganhar. Depois do prazo ninguém
+  // mais entra, mas quem já ganhou continua aparecendo pelo nome: busca uma vez, só pra isso.
   async function trazGente(){
-    if (Date.now() - buscou < 60e3 || !P.gifts.open) return;
+    const escolhe = P.gifts.open && !semDar(), nomes = semDar() && P.gifts.to.length && !gente;
+    if (Date.now() - buscou < 60e3 || !(escolhe || nomes)) return;
     buscou = Date.now(); genteErro = "";
     const s = segredo, j = await chama("/api/order/people");
     if (s !== segredo) return;
@@ -810,7 +899,8 @@ const Pedido = (() => {
       miolo: `<p>Este navegador não deixa o sabiá guardar nada neste aparelho. Se você pagasse por aqui, eu não teria como saber depois que o anúncio é seu.</p>
         <p>Abra o sabiá em outro navegador, como o Safari ou o Chrome, fora do modo privado.</p>`,
       pe: link ? bt("copia", "Copiar o link deste anúncio", { k: "link", cls: "pd-main" }) : bt("copia", "Copiar o endereço do sabiá", { k: "site", cls: "pd-main" }) };
-    const pago = P && P.paid, nome = pago && `<p class="pd-nome"><b>${t(ficha().nome) || "Sem título"}</b> <small>código ${t(P.code)}</small></p>`;
+    const pago = P && P.paid, nome = pago && `<p class="pd-nome"><b>${t(ficha().nome) || "Sem título"}</b> <small>código ${t(P.code)}</small></p>${
+      comPrazo() ? `<p class="pd-prazo" id="pd-prazo"></p>` : ""}`;
     if (R) return { titulo,
       miolo: `${nome}<p>${t(voltam(R))}</p><p>O texto e as imagens continuam na página.</p>${verExtras()}${verMais()}`,
       fala: erro, ruim: !!erro,
@@ -821,7 +911,7 @@ const Pedido = (() => {
       miolo: `<p><b>Este anúncio está pago${P ? ", mas não estou achando o pagamento" : ""}.</b></p>
         ${P ? `<p>Não pague de novo. Se continuar assim, fale com quem cuida do sabiá e diga o código ${t(ficha().codigo)}.</p>` : ""}${verMais()}`,
       fala: P ? P.trouble : resumo(), ruim: !!erro };
-    const saiu = pago && P.gifts.open, dados = pago && P.gifts.to.length >= P.gifts.people && P.gifts.to.every(x => x.st === "done");
+    const saiu = pago && (P.gifts.open || semDar()), dados = pago && P.gifts.to.length >= P.gifts.people && P.gifts.to.every(x => x.st === "done");
     const resta = pago && pende(), n = !pago ? 1 : passo || (saiu && !resta ? 3 : 2);
     if (n === 3) trazGente();
     const li = (i, rotulo, feito) => `<li class="${i === n ? "agora" : ""} ${feito ? "feito" : ""}"${i === n ? ' aria-current="step"' : ""}>${
@@ -992,6 +1082,7 @@ const Pedido = (() => {
     troca($("pd-miolo"), v.miolo);
     folha.querySelectorAll("[data-rede]").forEach(c => { c.checked = marcada(c.dataset.rede); });
     if (v.depois) v.depois();
+    pintaPrazo();
     troca(pe, v.pe || "");
     if (faz() !== antes || (andava && !anda)) acalma();
     andava = anda;
@@ -1008,13 +1099,15 @@ const Pedido = (() => {
     if ($("faixaTexto").textContent !== diz) $("faixaTexto").textContent = diz;
     troca($("faixaBotoes"), q === "cuida" ? bt("pagamentos", "Pagamentos") + bt("sai", "Sair")
       : q === "visita" ? bt("entrar", "Entrar com a senha") : bt("abre", "Meu anúncio"));
-    if (q === "paga") $("f-universal-all").textContent = P && P.paid && !P.returned ? "📣 Publicar" : `📣 Publicar · ${hr(a.price)}`;
+    if (q !== "paga") return;
+    $("f-universal-all").textContent = P && P.paid && !P.returned ? "📣 Publicar" : `📣 Publicar · ${hr(a.price)}`;
+    document.querySelectorAll(".porque").forEach(el => { if (el.textContent !== umVale()) el.textContent = umVale(); });      // um pedido de antes dos prazos vale como valia
   }
   // Os ✕ das listas mudam quando muda quem está aqui ou o que este pedido pode apagar.
   let apagava = null;
   const APAGA = ["instagram", "whatsapp", "telegram", "mastodon", "gcal"];
   // "deleting" também: se o sabiá caiu no meio de apagar, é pedindo de novo que resolve
-  const meus = () => P && !P.returned && !P.gifts.to.length ? APAGA.filter(k => ["sent", "deleting"].includes(estado(k))).map(k => canal(k).iri).filter(Boolean) : [];
+  const meus = () => P && !P.returned && !P.gifts.to.length && !venceu() ? APAGA.filter(k => ["sent", "deleting"].includes(estado(k))).map(k => canal(k).iri).filter(Boolean) : [];
   const podeApagar = iri => quem() === "paga" ? meus().includes(iri) : direto();
   function pintaListas(){
     const agora = quem() + meus();
@@ -1070,7 +1163,8 @@ const Pedido = (() => {
   // Apaga o que este pedido publicou numa rede. O ✕ das listas da página também vem pra cá.
   async function apaga(k){
     const c = canal(k), v = hr(P.price);
-    if (!await pergunta(`Apagar o anúncio ${k === "gcal" ? "da" : "do"} ${nome(k)}?`, `${c.again === false ? "Nesta rede não dá pra publicar outra vez." : "Dá pra publicar de novo nesta rede, corrigido, uma vez."} Os ${v} não voltam.${
+    if (!await pergunta(`Apagar o anúncio ${k === "gcal" ? "da" : "do"} ${nome(k)}?`, `${esgotou(k) || c.left === 0 ? "Nesta rede não dá pra publicar outra vez." : P.until != null ? `Dá pra publicar de novo nesta rede, corrigido, até o fim das ${horas()} horas.`
+      : "Dá pra publicar de novo nesta rede, corrigido, uma vez."} Os ${v} não voltam.${
       k === "instagram" ? " Só dá pra apagar se o post ainda tiver poucas curtidas, comentários e visualizações." : ""}`, "Apagar", "Voltar")) return;
     if (!folha || !folha.open) abreFolha("anuncio");
     passo = 2; anota({ apagou: { ...ficha().apagou, [k]: "eu" } });
@@ -1142,7 +1236,7 @@ const Pedido = (() => {
     if (r === 1) outro();
     if (!r) return;
     abreFolha("anuncio", k === undefined ? so : k);
-    if (r === 2){ passo = 2; recado = { texto: `O que já saiu não muda${meus().length ? " sozinho: pra corrigir, apague na rede e publique de novo, uma vez" : " mais"}.` }; pinta(); }
+    if (r === 2){ passo = 2; recado = { texto: `O que já saiu não muda${meus().length ? ` sozinho: pra corrigir, apague na rede e publique de novo, ${P.until != null ? `dentro das ${horas()} horas` : "uma vez"}` : " mais"}.` }; pinta(); }
   }
   // O Publicar da aba de uma rede: a mesma folha, com só ela marcada.
   function rede(k){
@@ -1177,7 +1271,7 @@ const Pedido = (() => {
     diz($("f-universal-porque"), fechou || "📣 não publica ainda: mostra o que vai sair em cada rede e como pagar.");
     const limite = CFG.media.reel?.max_video_bytes, reel = $("f-reel-imghint");
     if (limite > CABE && !ST.reel.files.length) diz(reel, (reel.antes ?? reel.innerHTML).replace(fmtMB(limite), fmtMB(CABE)));
-    document.querySelectorAll(".porque").forEach(el => diz(el, fechou || "Um pagamento vale uma publicação em cada rede."));
+    document.querySelectorAll(".porque").forEach(el => diz(el, fechou || umVale()));
     Object.keys(ST).forEach(k => diz(document.querySelector(`.pane[data-ch="${k}"] .target`), `→ ${t(CH[k].targetLabel)}`));     // sem o número do grupo
     if (pede) document.querySelectorAll("#is_posted, [id$='-posted']").forEach(c => { c.checked = true; });   // rascunho é de quem cuida
     document.querySelectorAll(".tab").forEach(b => { b.hidden = pede && b.dataset.ch !== "universal" && !ligada(b.dataset.ch); });

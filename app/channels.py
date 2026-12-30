@@ -59,7 +59,7 @@ def publish(channel: str, *, text: str = "", title: str = "",
             image_urls: Sequence[str] = (), blobs: Sequence[Blob] = (),
             alts: Sequence[str] = (), to: str = "", subreddit: str = "",
             event_start: str = "", event_end: str = "", location: str = "",
-            before: Callable[[], None] = nothing) -> dict:
+            before: Callable[[], None] = nothing, owner: Optional[dict] = None) -> dict:
     """Despacho único usado pela API. Devolve {"id", "permalink", "dry_run"}.
 
     before é chamado logo antes do passo que não tem volta (o que põe o anúncio no ar). Dali em
@@ -68,7 +68,7 @@ def publish(channel: str, *, text: str = "", title: str = "",
         return {"id": "DRYRUN", "permalink": "", "dry_run": True}
     fns = {
         # Reel: mesma Graph API do Instagram (instagram.py), só muda a mídia.
-        "reel": lambda: publish_reel(image_urls[0] if image_urls else "", text, before),
+        "reel": lambda: publish_reel(image_urls[0] if image_urls else "", text, before, owner),
         "whatsapp": lambda: publish_whatsapp(text, list(image_urls), before),
         "telegram": lambda: publish_telegram(text, list(image_urls), before),
         "mastodon": lambda: publish_mastodon(text, list(blobs), list(alts), before),

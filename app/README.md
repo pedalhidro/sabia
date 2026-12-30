@@ -57,7 +57,7 @@ Ler é de todo mundo. Publicar e apagar dependem do `mode` de `app/hidroreais.js
 | --- | --- | --- |
 | `livre` | qualquer pessoa | qualquer pessoa |
 | `senha` | quem cuida do sabiá e o robô do Telegram | quem cuida apaga tudo, a qualquer hora e com quantas curtidas tiver; o robô, só o que ele publicou |
-| `pago` | os dois acima, e quem paga em hidroreais | igual, e quem pagou apaga o próprio anúncio até dar os presentes |
+| `pago` | os dois acima, e quem paga em hidroreais, por 24 horas | igual, e quem pagou apaga o próprio anúncio nas 24 horas do pedido, até dar os presentes |
 
 Fora quem cuida, só dá pra apagar nas primeiras 24 h (no Instagram, enquanto tiver menos de 5 curtidas,
 2 comentários e 300 views; o Reel sai como a foto). Reddit e e-mail não se apagam por aqui, nem por quem
@@ -70,17 +70,37 @@ faltando **fecham** a porta, nunca abrem. Trocar o `mode` é um commit: publica 
 
 | campo | o que é |
 | --- | --- |
-| `price` | hidroreais por anúncio |
-| `gift_each`, `gift_people` | quanto ganha cada pessoa presenteada, e quantas são |
+| `price` | hidroreais por 24 horas de uso (hoje `"20"`) |
+| `gift_each`, `gift_people` | quanto ganha cada pessoa presenteada, e quantas são (hoje `"20"` e `5`: até 100 por anúncio) |
 | `chain`, `token`, `memos`, `rpc` | a rede da moeda, os dois contratos (o da moeda e o das mensagens) e os servidores por onde ler |
+| `minter` | o contrato por onde o sabiá cria as moedas que faltam pros presentes (o `selfMinter` do dimdim). `""` = não cria: os presentes dependem do saldo da conta |
 | `start_block` | desde que bloco procurar pagamentos: o de quando a conta do sabiá passou a valer nesta rede |
 | `app`, `api` | endereços do dimdim |
 
 ## Publicar com hidroreais
 
-Um pagamento de `price` pra conta do sabiá vale **um anúncio, uma vez em cada rede**. Com ele no
-ar numa rede social, quem pagou escolhe até `gift_people` pessoas do dimdim, menos a si, e cada
-uma ganha `gift_each` da conta do sabiá.
+Um pagamento de `price` (20) pra conta do sabiá vale **24 horas de uso**, contadas de quando o
+sabiá vê o pagamento: publicar em todas as redes, apagar e publicar de novo. Com o anúncio no ar
+numa rede social, quem pagou tem **uma semana** pra escolher até `gift_people` (5) pessoas do
+dimdim, menos a si, e cada uma ganha `gift_each` (20) da conta do sabiá: até 100 por anúncio.
+
+- **Nas 24 horas:** em cada rede, um anúncio no ar por vez; pra corrigir, apaga e publica de novo.
+  São até 3 publicações e 5 tentativas por rede (a tentativa que a rede recusa conta; são 5, e não
+  mais, por causa da cota do Instagram: `orders.py`, `IMAGES`).
+- **Depois das 24 horas** quem pagou não publica, não apaga e não publica de novo com aquele
+  pedido: faz outro. Quem cuida continua podendo apagar, e devolver o que não saiu. Uma publicação
+  que começou antes do fim termina. Se nada saiu, quem pagou ainda pega os 20 de volta.
+- **A semana dos presentes** conta da primeira vez no ar numa rede social (apagar depois não muda
+  o prazo). O que não foi escolhido até lá não é dado. Um presente escolhido a tempo e ainda não
+  entregue sai depois do prazo.
+- **De onde saem os 100:** da conta do sabiá. Quando o saldo não chega, o sabiá **cria** o que
+  falta, pelo contrato `minter` (um pedido assinado pela conta dele, que o dimdim entrega). O banco
+  da moeda diz quanto essa conta pode criar por dia: 400, os presentes de 4 anúncios. Passando disso,
+  o presente fica anotado e espera: no outro dia a pessoa volta e toca em "Tentar de novo" (é o que
+  a página diz a ela; nada sai sozinho). A devolução espera do mesmo jeito. Sem `minter`, vale só o
+  saldo.
+- **Pedido pago antes desta regra** (sem prazo anotado) vale como valia: o preço e o presente com
+  que foi pago, uma publicação e uma correção por rede, sem as 24 horas e sem prazo nos presentes.
 
 - **O pagamento é um pagamento comum do dimdim**, com o código do pedido na mensagem
   (`Anúncio K7F3-9QXM`). O navegador inventa um segredo e o guarda; o código sai dele. Antes de
@@ -95,13 +115,17 @@ uma ganha `gift_each` da conta do sabiá.
   envios do dia são de todo mundo); quem cuida, enquanto não houver nada no ar nem presente dado.
   Pagamento errado ou em dobro também volta.
 - **Os presentes abrem com o anúncio no ar** (Agenda e e-mail sozinhos não contam). Depois do
-  primeiro, só quem cuida apaga o anúncio. O dimdim manda até 20 transferências por dia de cada conta.
+  primeiro, só quem cuida apaga o anúncio. O dimdim manda até 20 transferências por dia de cada conta
+  (por isso `RELAY_LIMITS`, abaixo), e criar moedas também conta como um envio.
 - **O que ele não resolve:** alguém pode convidar a si mesmo com um segundo telefone e se
   presentear. São pessoas, não contas: isso se resolve conversando.
 
 Mora em `orders.py` (o pedido), `coin.py` (a moeda e o dimdim) e `state.py` (o bucket privado).
 Os pedidos ficam em `orders/<rede>/<pagamento>`, os pagamentos vistos em `payments/<rede>/<conta>`,
-quem publicou cada anúncio em `authors/…`.
+quem publicou cada anúncio em `authors/…`, de que pedido é cada post do Instagram em `taken/<post>`
+(um post tem um dono só: o de outro pedido, com a mesma legenda, nunca conta como "o meu"), e o
+último pedido de criar moedas em `mint/<rede>/<conta>` (só um vale por vez; não apague: é ele que
+impede de criar duas vezes).
 
 ### Ligar a cobrança
 
@@ -110,22 +134,44 @@ quem publicou cada anúncio em `authors/…`.
    conta de serviço própria, bucket privado, carteira e senhas no Secret Manager. Siga o que ele
    pedir no fim (Agenda, robô, dimdim, guardar a senha).
 3. Se os hidroreais vão mudar de rede, mude **antes** de cobrar: um pedido vale só na rede em que
-   foi pago. A conta do sabiá é a que o passo 2 mostrou.
+   foi pago. A conta do sabiá é a que o passo 2 mostrou. (Ficando na rede de hoje, pule pro 4.)
    - No `npm run move:coins` do hidroreais, ela vai junto e ganha nome:
      `ALSO_HOLDERS=0xCONTA RENAME='{"0xCONTA":"sabiá"}'`. Sem nome, quem for pagar vê só o endereço.
-   - No `server/.env.gnosis` de lá, `RELAY_LIMITS={"0xCONTA": 100}`: 20 envios por dia, o normal,
-     são os presentes de só 4 anúncios.
    - Aqui, `scripts/cobranca.sh rede ../hidroreais/deployments/100.json https://<servidor novo>` troca
      de uma vez tudo que depende da rede. Publique, e cadastre a conta no dimdim novo (o `preparar`
      mostra o comando).
-4. `scripts/cobranca.sh conferir` sem nenhum ✗.
-5. Troque o `mode` pra `"pago"`.
+4. **Criar moedas, em qualquer rede.** Cada anúncio paga 20 e dá até 100, então sem isto os
+   presentes param quando o saldo acaba, e o `conferir` do passo 5 mostra um ✗. Nesta ordem:
+   - No hidroreais, publique o contrato que cria moedas (SelfMinter) e o servidor do dimdim com ele
+     (`docs/MAINNET.md` de lá, 1.7). O `deployments/<rede>.json` de lá ganha a linha `selfMinter`.
+   - Só então o dimdim mostra "Emissão própria" em #/bank → Ajustes: o banco dá à conta do sabiá o
+     limite de 400 por dia.
+   - No servidor do dimdim (`server/.env` da rede), `RELAY_LIMITS={"0xCONTA": 100}`: 20 envios por
+     dia, o normal, são os presentes de só 4 anúncios, e cada criação de moedas também é um envio.
+   - Aqui, copie o contrato pro `minter` e publique o sabiá:
+
+     ```bash
+     scripts/cobranca.sh rede ../hidroreais/deployments/10200.json https://dimdim-api.pedalhidrografi.co
+     ```
+
+     (Na Gnosis, o `100.json` e o servidor de lá.) Se o arquivo dos hidroreais ainda não traz o
+     contrato de recados (`memos`) e a rede e a moeda são as mesmas, fica o que já estava aqui.
+5. Com essa versão **no ar**, `scripts/cobranca.sh conferir` sem nenhum ✗. Ele compara o arquivo com
+   o que o sabiá no ar usa: antes de publicar, a linha de criar moedas sai com ✗.
+6. Troque o `mode` pra `"pago"`.
 
 ### Parar, trocar a senha, achar um pagamento
 
 - **Parar às pressas:** `mode` `"senha"`. Para tudo o que é de quem pagou, inclusive presentes, e
   volta de onde estava com `"pago"`. Não volte a versão pelo console do Cloud Run pra isso: a antiga
-  pode ser uma em que qualquer pessoa publica.
+  pode ser uma em que qualquer pessoa publica. As 24 horas e a semana dos presentes continuam
+  contando enquanto está parado.
+- **Parar de criar moedas:** `minter` `""` aqui (os presentes passam a depender do saldo, e os
+  pedidos pagos esperam), ou limite 0 no banco (dimdim, #/bank → Ajustes). O limite 0 também fecha
+  os pagamentos novos, com o motivo na lista de quem cuida: receber 20 sem poder dar os 100 seria
+  ficar devendo.
+- **Um pedido que passou das 24 horas** com algo pra arrumar: quem pagou não consegue mais. Quem
+  cuida devolve o dinheiro (se nada saiu), apaga o anúncio, ou publica e apaga ele mesmo.
 - **Trocar a senha de quem cuida** (o segundo bloco derruba a antiga; o terceiro mostra a nova, pra
   guardar num gerenciador de senhas):
 
@@ -147,6 +193,55 @@ quem publicou cada anúncio em `authors/…`.
   de novo: o sabiá relê tudo desde o `start_block`. Os pedidos não se perdem.
 - **Nunca apague o secret `sabia-wallet-key`:** é o dinheiro que está na conta.
 
+### Trocar de rede
+
+Um pedido vale só na rede em que foi pago, e os prazos dele não esperam. Pare de receber pagamentos
+novos **oito dias antes** da mudança, que são as 24 horas e a semana dos presentes, ou devolva à mão
+o que ainda estiver aberto. Não existe um `mode` que feche só os pagamentos novos: `"senha"` para
+também quem já pagou (e os prazos continuam contando), então o jeito é avisar a data e, no dia,
+devolver pela lista de quem cuida o que não tiver saído.
+Depois da mudança: `scripts/cobranca.sh rede <arquivo da rede nova> <servidor novo>` (ele também
+copia o `minter`), publique, cadastre a conta no dimdim novo e ponha o `RELAY_LIMITS` dela lá (o
+passo 4 de "Ligar a cobrança"), rode `scripts/cobranca.sh conferir` e, se ele disser que o sabiá não
+pode criar moedas, peça ao banco o limite da conta.
+
+### Se a chave do sabiá vazar
+
+Quem tiver a chave consegue gastar o saldo da conta e criar até 400 hidroreais por dia, nada mais.
+Nesta ordem:
+
+1. **O banco põe o limite da conta em 0** (dimdim, #/bank → Ajustes, "Emissão própria"): isso para
+   a criação na hora e fecha os pagamentos novos. O saldo que estiver na conta, quem tem a chave
+   ainda leva.
+2. **Uma chave nova.** O `scripts/cobranca.sh preparar` nunca troca a chave; é à mão. O primeiro
+   bloco guarda a nova sem mostrar na tela (a antiga continua lá, como versão anterior: não apague),
+   o segundo faz o sabiá passar a usar:
+
+   ```bash
+   openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add sabia-wallet-key --data-file=- --project=pedal-hidrografico
+   ```
+
+   ```bash
+   gcloud run services update ph-composer --project=pedal-hidrografico --region=southamerica-east1 --update-labels=chave=$(date +%s)
+   gcloud run services update-traffic ph-composer --project=pedal-hidrografico --region=southamerica-east1 --to-latest
+   ```
+
+3. **A conta nova.** Chave nova é conta nova, com outro endereço e sem moedas.
+   `scripts/cobranca.sh preparar` de novo não troca nada: mostra a conta nova e, no fim, o que falta
+   à mão pra ela: cadastrar no dimdim (com nome), o limite de 400 no banco e o `RELAY_LIMITS` no
+   servidor do dimdim (tire de lá a conta antiga, e deixe o limite dela no banco em 0 pra sempre).
+4. `scripts/cobranca.sh conferir` sem nenhum ✗. Aí os pagamentos novos voltam sozinhos.
+
+O que acontece com o que estava aberto:
+
+- **Quem já tinha pago** à conta antiga continua publicando até o fim das 24 horas. Os presentes e a
+  devolução desses pedidos o sabiá não manda mais (ele responde "Este pedido é de uma conta antiga
+  do sabiá. Fale com quem cuida dele."): quem cuida acerta com a pessoa por fora, pelo dimdim.
+- **A lista de quem cuida** passa a mostrar só os pagamentos feitos à conta nova.
+- **Quem estava com a folha de pagar aberta** vê, ao recarregar, a conta e a mensagem novas (a
+  mensagem de um pedido sai da chave). Um pagamento feito à conta antiga depois da troca o sabiá
+  não acha: avise quem costuma publicar, e devolva por fora se acontecer.
+
 ### Ensaiar sem gastar
 
 ```bash
@@ -154,7 +249,7 @@ cd app && python fakes.py      # moeda, dimdim e redes de mentira em http://127.
 ```
 
 O começo do `fakes.py` diz como ensaiar cada defeito (rede que recusa ou não responde, dimdim no
-limite, moeda fora do ar).
+limite, moeda fora do ar, criar moedas que demora, bate no limite do dia ou é recusado).
 
 ## Vindo do amora (🎨 Arte de anúncio)
 
@@ -343,6 +438,7 @@ Um token pego direto no Graph API Explorer é **curto (~1h)** — não use.
 cd app && python test_post_delete.py   # Instagram: Graph API falsa; não toca na conta real
 cd app && python test_channels.py      # demais canais: APIs falsas (Whapi/Telegram/Mastodon/Reddit/SMTP/Agenda)
 cd app && python test_orders.py        # quem pode publicar, pagamentos, presentes e devoluções, com o mundo do fakes.py
+python3 scripts/test_cobranca.py       # o scripts/cobranca.sh (rede, conferir), com gcloud, dimdim e rede de mentira
 ```
 
 O `test_channels.py` cobre a forma RDF de cada canal (imagem única no

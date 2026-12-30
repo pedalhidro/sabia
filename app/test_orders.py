@@ -21,8 +21,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fakes import (ADMIN, ANA, ANA_WALLET, BIA, BOT, CAU, CHAT, CONTAINERS, DEO, EVA, FIA, GIL, IG, KEY, MADE, MEDIA, NET,
-                   OUT, SABIA, STRANGER, TMP, channels, coin, forget, instagram, person, real_sleep, slow, tokens, world)
+from fakes import (ADMIN, ANA, ANA_WALLET, BIA, BOT, CAU, CHAT, CONTAINERS, DEO, EVA, FIA, GIL, IG, KEY, MADE, MEDIA, MINTER,
+                   NET, OUT, SABIA, STRANGER, TMP, channels, coin, forget, instagram, person, real_sleep, slow, tokens, world)
 
 import access
 import main
@@ -171,7 +171,7 @@ check("senha errada: diz que não confere, em vez de falar de preço", all(
     r.status_code == 403 and "senha não confere" in r.json()["error"]
     for r in (publish(basic("x" * 20)), client.get("/api/whoami", headers=basic("x" * 20)))))
 r = publish()
-check("sem pagar: 402 que diz o preço e onde pagar", r.status_code == 402 and "50 hidroreais" in r.json()["error"]
+check("sem pagar: 402 que diz o preço e onde pagar", r.status_code == 402 and "20 hidroreais por 24 horas" in r.json()["error"]
       and "sabia.pedalhidrografi.co" in r.json()["error"], r.text)
 check("segredo nas rotas de quem cuida: 403", client.post(
     "/api/orders/refund", data=BODY["/api/orders/refund"], headers={"X-Order": secret()}).status_code == 403)
@@ -192,7 +192,8 @@ check("…e a senha de quem cuida também abre", client.get("/api/config", heade
 Config.APP_PASSWORD = ""
 cfg = client.get("/api/config").json()["access"]
 check("a página sabe o preço e os presentes", (cfg["mode"], cfg["price"], cfg["gift_each"], cfg["gift_people"], cfg["closed"])
-      == ("pago", "50", "4", 5, ""), cfg)
+      == ("pago", "20", "20", 5, ""), cfg)
+check("…as 24 horas, a semana e o total dos presentes", (cfg["hours"], cfg["gift_days"], cfg["gift_total"]) == (24, 7, "100"), cfg)
 
 print("\n2) configuração que não fecha a conta fecha a porta")
 for what, name, value in (("sem carteira", "SABIA_WALLET_KEY", ""), ("carteira torta", "SABIA_WALLET_KEY", "0x12"),
@@ -257,6 +258,15 @@ check("conta e separador de domínio", coin.account() == "0x70997970C51812dc3A01
 check("número de uso único", nonce.hex() == "7a7a2e5be7c1cd151fd62e3312595b2bedf66feabd7cb53d025e55ffb2dd5840")
 check("assinatura", got["signature"] == "0x44b2f890a4c2fb4d426811f73805378272573530c7064dadf6a5b47b9b5f50c3"
       "35d39a982cbab32ffd09fd30e548ec92561706aa8f73b5ab0963d485afe3cc131c", got["signature"])
+# O pedido de criar moedas (SelfMinter): os números são os da especificação, e o contrato confere os mesmos.
+V_MINTER, V_ACCOUNT = "0x6666666666666666666666666666666666666666", "0x70997970c51812dc3a1c7b9c11be5b7a8c8779c8"
+V_NONCE = bytes.fromhex("2b13b7e452bec6b05723a8f73738927b071855040bdca314d52d7b69a314bbf9")
+check("criar moedas: tipo e separador de domínio", coin.keccak(coin.MINT).hex() == "635314832f9785f4133da5c0916013110e143cc333eff032839544e94a9e6937"
+      and coin.mint_domain(V_MINTER, 10200).hex() == "aa7c3b938884af5d454f6c5a862bf1d3350771de37b901d4ad0b54189b0eb9db")
+digest = coin.mint_digest(V_MINTER, V_ACCOUNT, 80 * COIN, 1800000000, V_NONCE, 10200)
+check("criar moedas: o que se assina", digest.hex() == "e4f80082a5f2053209283741321d3461783b088ba315c1da771cc1a4319c1c36", digest.hex())
+check("criar moedas: assinatura", coin._seal(digest) == "0x51650b2379b9f693471409102b01e0e8f335d3dbc50313125ca4e16b0d345f30"
+      "1c29dacd9778b6a32f776886b64607a1efc26b0465ca6dfbfc31cc2b870ef0001c", coin._seal(digest))
 check("endereço com maiúsculas de conferência", got["to"] == "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65")
 
 print("\n4) o pagamento")
@@ -264,7 +274,7 @@ s = secret()
 before = files()
 o = look(s)
 link = urllib.parse.parse_qs(o["pay"].split("?", 1)[1])
-check("o link leva conta, valor e mensagem com o código", link == {"to": [coin.account()], "amount": ["50"],
+check("o link leva conta, valor e mensagem com o código", link == {"to": [coin.account()], "amount": ["20"],
       "msg": [f"Anúncio {o['code']}"]} and re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}", o["code"]), o["pay"])
 check("nada fica guardado antes de o dinheiro chegar", files() == before, set(files()) - set(before))
 check("o mesmo segredo dá sempre o mesmo código, e outro dá outro", look(s)["code"] == o["code"] != look(secret())["code"])
@@ -299,7 +309,7 @@ o = look(s2)
 check("pago duas vezes: um vale, o outro dá pra devolver", o["paid"] and [e["payment"] for e in o["extras"]] == [second], o["extras"])
 have = world.coins.get(BIA, 0)
 together(6, lambda i: post("refund", s2, payment=second))
-check("devolvido uma vez só, mesmo com 6 toques juntos", world.coins[BIA] == have + 50 * COIN, world.coins[BIA] / COIN)
+check("devolvido uma vez só, mesmo com 6 toques juntos", world.coins[BIA] == have + 20 * COIN, world.coins[BIA] / COIN)
 check("e o pedido continua valendo", look(s2)["paid"] and look(s2)["extras"][0]["st"] == "done", look(s2)["extras"])
 
 a, b = secret(), secret()
@@ -475,15 +485,17 @@ forget()
 r = client.get("/api/order", headers={"X-Order": "curto"})
 check("segredo malformado: 400", r.status_code == 400, r.text)
 
-print("\n5) publicar: uma vez em cada rede")
+print("\n5) publicar: uma no ar por vez em cada rede")
 s = bought()
 world.down = world.dimdim_down = True
 forget()
 r = publish(s, text="com a moeda fora do ar")
 check("pedido pago publica mesmo com a rede da moeda e o dimdim fora do ar", r.status_code == 200, r.text)
 world.down = world.dimdim_down = False
-check("de novo na mesma rede: recusado", publish(s, text="com a moeda fora do ar").status_code == 409
-      and sent_count("com a moeda fora do ar") == 1)
+r = publish(s, text="com a moeda fora do ar")
+check("de novo na mesma rede, com o anúncio no ar: recusado, e diz como corrigir", r.status_code == 409
+      and r.json()["error"] == "Nesta rede o anúncio já está no ar. Pra corrigir, apague e publique de novo."
+      and sent_count("com a moeda fora do ar") == 1, r.text)
 o = look(s)
 check("o pedido guarda o link e o registro", o["channels"]["telegram"]["st"] == "sent"
       and "t.me/" in o["channels"]["telegram"]["url"] and o["channels"]["telegram"]["iri"], o["channels"])
@@ -506,7 +518,7 @@ NET["telegram"] = "refuse"
 r = publish(s, text="recusado")
 check("a rede recusou: 422 com o motivo, e a vez volta", r.status_code == 422 and "chat not found" in r.text
       and look(s)["channels"]["telegram"]["st"] == "failed" and look(s)["refundable"], r.text)
-for _ in range(orders.MAX_TRIES - 1):
+for _ in range(orders.WINDOW_TRIES - 1):
     publish(s, text="recusado")
 NET["telegram"] = "ok"
 check("tentar tem fim", publish(s).status_code == 409 and "vezes demais" in publish(s).text)
@@ -621,8 +633,15 @@ publish(a, "instagram", images=1, caption="dois iguais")
 NET["instagram"] = "timeout_after"
 publish(b, "instagram", images=1, caption="dois iguais")
 NET["instagram"] = "ok"
-check("dois posts com o mesmo texto: saiu, sem chutar qual é o link", on_air(b, "instagram")["st"] == "sent"
-      and on_air(b, "instagram")["url"] == "" and on_air(a, "instagram")["url"], on_air(b, "instagram"))
+check("dois pedidos com o mesmo texto: o post de um nunca conta como o do outro, e cada um fica com o seu link",
+      on_air(b, "instagram")["st"] == "sent" and on_air(b, "instagram")["url"].endswith(f"/M{len(MEDIA)}/")
+      and on_air(a, "instagram")["url"].endswith(f"/M{len(MEDIA) - 1}/"), (on_air(a, "instagram"), on_air(b, "instagram")))
+publish(basic(ADMIN), "instagram", images=1, caption="dois sem pedido")
+NET["instagram"] = "timeout_after"
+r = publish(basic(ADMIN), "instagram", images=1, caption="dois sem pedido")
+NET["instagram"] = "ok"
+check("sem pedido, dois posts com o mesmo texto: saiu, sem chutar qual é o link", r.status_code == 200
+      and r.json()["instagram"]["permalink"] == "", r.text)
 a, b = bought(ANA), bought(BIA)
 publish(a, "instagram", images=1, caption="o da Ana")
 NET["instagram"] = "timeout_after"
@@ -796,8 +815,8 @@ publish(s, "gcal", title="Pedal", event_start="2027-01-10T08:00")
 check("só a agenda não abre", look(s)["channels"]["gcal"]["st"] == "sent" and not look(s)["gifts"]["open"])
 publish(s)
 o = look(s)
-check("com o anúncio no ar numa rede social, abrem: 5 pessoas, 4 cada", o["gifts"]["open"]
-      and (o["gifts"]["each"], o["gifts"]["people"]) == ("4", 5) and not o["refundable"], o["gifts"])
+check("com o anúncio no ar numa rede social, abrem: 5 pessoas, 20 cada, 100 no total", o["gifts"]["open"]
+      and (o["gifts"]["each"], o["gifts"]["people"], o["gifts"]["total"]) == ("20", 5, "100") and not o["refundable"], o["gifts"])
 people = client.get("/api/order/people", headers={"X-Order": s}).json()
 who = {p["address"].lower() for p in people}
 check("a lista não tem quem pagou nem o sabiá", ANA not in who and SABIA not in who and len(who) == 6, people)
@@ -822,16 +841,16 @@ world.asked = 0
 together(6, lambda i: post("gifts", s, to=[DEO, EVA]))
 check("e um pedido só ao dimdim pra cada (o limite dele é por dia)", world.asked == 2, world.asked)
 got = {a: (world.coins.get(a, 0) - start[a]) / COIN for a in start}
-check("6 toques juntos: cada um recebe 4, uma vez", got == {BIA: 4, CAU: 4, DEO: 4, EVA: 4, FIA: 0, GIL: 0}, got)
+check("6 toques juntos: cada um recebe 20, uma vez", got == {BIA: 20, CAU: 20, DEO: 20, EVA: 20, FIA: 0, GIL: 0}, got)
 world.relay = "limit"
 r = post("gifts", s, to=GIL)
 check("dimdim no limite do dia: explica, e a escolha fica guardada", r.status_code == 409 and "amanhã" in r.text
       and look(s)["gifts"]["to"][-1]["st"] == "waiting", r.text)
 world.relay = "ok"
 r = post("gifts", s)
-check("tentar de novo entrega", r.status_code == 200 and world.coins[GIL] - start[GIL] == 4 * COIN, r.text)
+check("tentar de novo entrega", r.status_code == 200 and world.coins[GIL] - start[GIL] == 20 * COIN, r.text)
 check("a sexta pessoa não cabe", post("gifts", s, to=FIA).status_code == 400)
-check("saiu da conta do sabiá: 20 no total", sum(world.coins.get(a, 0) - start[a] for a in start) == 20 * COIN
+check("saiu da conta do sabiá: 100 no total", sum(world.coins.get(a, 0) - start[a] for a in start) == 100 * COIN
       and all(g["st"] == "done" for g in look(s)["gifts"]["to"]), look(s)["gifts"])
 s = bought(CAU)
 publish(s)
@@ -841,7 +860,7 @@ r = post("gifts", s, to=DEO)
 world.relay = "ok"
 check("o dimdim entregou e não respondeu: avisa", r.status_code == 409 and "2 minutos" in r.text, r.text)
 r = post("gifts", s)
-check("e tentar de novo não paga duas vezes", world.coins[DEO] == start + 4 * COIN and look(s)["gifts"]["to"][0]["st"] == "done", r.text)
+check("e tentar de novo não paga duas vezes", world.coins[DEO] == start + 20 * COIN and look(s)["gifts"]["to"][0]["st"] == "done", r.text)
 world.relay = "timeout_before"
 post("gifts", s, to=EVA)
 world.relay = "ok"
@@ -876,13 +895,15 @@ who = {p["address"].lower() for p in client.get("/api/order/people", headers={"X
 check("pagou com a carteira ligada: a conta da pessoa também não ganha", ANA not in who and post("gifts", s, to=ANA).status_code == 400)
 s = bought(ANA)
 publish(s)
-left, world.coins[SABIA] = world.coins[SABIA], COIN
+left, world.coins[SABIA], Config.HIDRO["minter"] = world.coins[SABIA], COIN, ""
 r = post("gifts", s, to=BIA)
-world.coins[SABIA] = left
-check("sabiá sem moedas: explica e guarda a escolha", r.status_code == 409 and "sem moedas" in r.text and look(s)["gifts"]["to"], r.text)
+world.coins[SABIA], Config.HIDRO["minter"] = left, MINTER
+check("sabiá sem moedas e sem por onde criar: explica e guarda a escolha", r.status_code == 409 and "sem moedas" in r.text
+      and look(s)["gifts"]["to"] and not world.mint_posts, r.text)
 Config.HIDRO["gift_each"], Config.HIDRO["price"] = "9", "70"
-check("mudar o preço não muda o que já foi pago", (look(s)["gifts"]["each"], look(s)["price"]) == ("4", "50"), look(s)["gifts"])
-Config.HIDRO["gift_each"], Config.HIDRO["price"] = "4", "50"
+o = look(s)
+check("mudar o preço não muda o que já foi pago", (o["gifts"]["each"], o["gifts"]["total"], o["price"]) == ("20", "100", "20"), o["gifts"])
+Config.HIDRO["gift_each"], Config.HIDRO["price"] = "20", "20"
 
 s, unused, owing = bought(ANA), bought(ANA), bought(ANA)
 publish(s)
@@ -907,7 +928,7 @@ print("\n9) devolução")
 s = bought(DEO)
 have = world.coins.get(DEO, 0)
 together(6, lambda i: post("refund", s))
-check("nada saiu: os 50 voltam, uma vez só", world.coins[DEO] == have + 50 * COIN, (world.coins[DEO] - have) / COIN)
+check("nada saiu: os 20 voltam, uma vez só", world.coins[DEO] == have + 20 * COIN, (world.coins[DEO] - have) / COIN)
 s = bought(DEO)
 have = world.coins[DEO]
 world.relay = "limit"
@@ -915,7 +936,7 @@ r = post("refund", s)
 check("dimdim no limite do dia: a devolução fica marcada", r.status_code == 409 and look(s)["returned"]["st"] == "waiting"
       and world.coins[DEO] == have and publish(s).status_code == 402, r.text)
 world.relay = "ok"
-check("e pedir de novo devolve", post("refund", s).status_code == 200 and world.coins[DEO] == have + 50 * COIN)
+check("e pedir de novo devolve", post("refund", s).status_code == 200 and world.coins[DEO] == have + 20 * COIN)
 other = bought(CAU)
 wrong = world.pay(CAU, "7", text=look(other)["message"])
 world.relay = "limit"
@@ -961,7 +982,7 @@ world.relay = "ok"
 check("o dimdim recusou: a lista não diz que devolveu", r.status_code == 409 and row(pid)["returned"] == "waiting"
       and world.coins.get(EVA, 0) == have, row(pid))
 r = give_back(pid)
-check("quem cuida devolve um pagamento sem pedido", r.status_code == 200 and world.coins[EVA] == have + 50 * COIN, r.text)
+check("quem cuida devolve um pagamento sem pedido", r.status_code == 200 and world.coins[EVA] == have + 20 * COIN, r.text)
 check("e aí o código não vale mais", not look(s)["paid"])
 check("a lista de quem cuida conta a história", row(pid)["returned"] == "done" and not row(pid)["order"], row(pid))
 
@@ -973,7 +994,7 @@ found = {q: bool(row(lost, q)) for q in ("", "ESQUECI O CODIGO", "BIA", FIA, los
 check("sessenta pagamentos depois ele some da lista, e a busca acha: pela mensagem, pelo nome, pelo endereço, pela transação",
       list(found.values()) == [False, True, True, True, True, True, False], found)
 hog = person(0x7000)
-bills = [bought(hog, amount="50") for _ in range(orders.MAX_REFUNDS + 1)]
+bills = [bought(hog, amount="20") for _ in range(orders.MAX_REFUNDS + 1)]
 n = len(world.relayed)
 codes = [r.status_code for r in together(len(bills), lambda i: post("refund", bills[i]))]
 left = next(s for s, c in zip(bills, codes) if c != 200)
@@ -985,7 +1006,7 @@ for _ in range(orders.MAX_REFUNDS + 1):
 world.relay = "ok"
 check("insistir numa devolução que o dimdim recusou não gasta as do dia", post("refund", s).status_code == 200, look(s)["returned"])
 check("…e isso não atrapalha os outros, nem quem cuida", post("refund", bought(GIL)).status_code == 200
-      and give_back(orders.find(left)[0]).status_code == 200 and world.coins[hog] == 50 * COIN * len(bills))
+      and give_back(orders.find(left)[0]).status_code == 200 and world.coins[hog] == 20 * COIN * len(bills))
 
 print("\n10) apagar")
 s, thief = bought(ANA), bought(BIA)
@@ -1000,9 +1021,17 @@ NET["telegram"] = "ok"
 check("quem publicou apaga", erase({"X-Order": s}).status_code == 200 and look(s)["channels"]["telegram"]["st"] == "deleted")
 check("apagado não dá presente nem dinheiro de volta", post("gifts", s, to=BIA).status_code == 409 and post("refund", s).status_code == 409)
 iri = publish(s, text="corrigido").json()["iri"]
-check("e publica corrigido, uma vez", look(s)["channels"]["telegram"]["st"] == "sent" and look(s)["gifts"]["open"])
+check("e publica corrigido", look(s)["channels"]["telegram"]["st"] == "sent" and look(s)["gifts"]["open"]
+      and look(s)["channels"]["telegram"]["left"] == 1, look(s)["channels"])
 erase({"X-Order": s})
-check("mais que isso, não", publish(s).status_code == 409 and "corrigiu" in publish(s).text)
+iri = publish(s, text="corrigido de novo").json()["iri"]
+check("…e mais uma vez: são três publicações por rede nas 24 horas", look(s)["channels"]["telegram"]["st"] == "sent"
+      and (look(s)["channels"]["telegram"]["left"], look(s)["channels"]["telegram"]["again"]) == (0, False), look(s)["channels"])
+erase({"X-Order": s})
+n = len(OUT)
+r = publish(s)
+check("mais que isso, não", r.status_code == 409 and r.json()["error"] ==
+      "Este pedido já publicou três vezes nesta rede. Pra publicar outra vez, faça outro pedido." and len(OUT) == n, r.text)
 s = bought(ANA)
 iri = publish(s).json()["iri"]
 post("gifts", s, to=BIA)
@@ -1018,7 +1047,7 @@ iri = publish(s).json()["iri"]
 check("com o anúncio no ar, nem quem cuida devolve", returns(s) == 409)
 erase(basic(ADMIN))
 have = world.coins.get(ANA, 0)
-check("apagado o anúncio, quem cuida pode devolver", returns(s) == 200 and world.coins[ANA] == have + 50 * COIN)
+check("apagado o anúncio, quem cuida pode devolver", returns(s) == 200 and world.coins[ANA] == have + 20 * COIN)
 
 wipe = lambda iri, h: client.post("/api/announcements/delete", data={"iri": iri}, headers=h)  # noqa: E731
 on_list = lambda channel, iri: iri in client.get("/api/announcements", params={"channel": channel}).text  # noqa: E731
@@ -1225,7 +1254,7 @@ gcs.bucket.lose = 4
 post("gifts", s, to=[BIA])
 gcs.bucket.lose = 0
 post("gifts", s)
-check("…nem paga duas vezes", world.coins[BIA] == have + 4 * COIN and len(look(s)["gifts"]["to"]) == 1, look(s)["gifts"])
+check("…nem paga duas vezes", world.coins[BIA] == have + 20 * COIN and len(look(s)["gifts"]["to"]) == 1, look(s)["gifts"])
 state._store = old_store
 forget()
 
@@ -1250,7 +1279,14 @@ check("nenhuma página que rode script de fora", all(client.get(p).status_code =
 s, n = bought(ANA), len(CONTAINERS)
 publish(s, "instagram", images=10, tagged="amiga", collaborators="conta_ruim")     # o álbum é recusado, e ele tenta sem ela
 check("uma pessoa sozinha não gasta a cota do dia do Instagram",
-      (orders.MAX_REFUNDS + 1) * orders.MAX_TRIES * (len(CONTAINERS) - n) <= 400, len(CONTAINERS) - n)
+      (orders.MAX_REFUNDS + 1) * max(orders.WINDOW_TRIES, orders.MAX_TRIES) * (len(CONTAINERS) - n) <= 400
+      and len(CONTAINERS) - n <= orders.IMAGES, len(CONTAINERS) - n)
+s, n = bought(ANA), len(CONTAINERS)
+publish(s, "instagram", images=10, tagged="conta_ruim", collaborators="conta_ruim")   # recusado com tudo, sem as marcações, sem ninguém
+check("…nem no pior caso de uma tentativa (o carrossel refeito duas vezes)", len(CONTAINERS) - n <= orders.IMAGES
+      and (orders.MAX_REFUNDS + 1) * max(orders.WINDOW_TRIES, orders.MAX_TRIES) * orders.IMAGES <= 400, len(CONTAINERS) - n)
+check("…e a conta fecha com os números de agora", (orders.MAX_REFUNDS + 1) * orders.WINDOW_TRIES * 11 <= 400
+      and (orders.WINDOW_POSTS, orders.WINDOW_TRIES, orders.MAX_POSTS, orders.MAX_TRIES) == (3, 5, 2, 5))
 matrix = lambda file: publish(basic(ADMIN), "universal", images=1, file=file, blocks="oi")  # noqa: E731
 for mime in ("text/html", "image/svg+xml", "application/xhtml+xml", "application/octet-stream"):
     evil = ("foto.jpg", b"<script>alert(1)</script>", mime)
@@ -1326,6 +1362,616 @@ check("nenhum onclick= escrito no HTML (a política não deixaria rodar)",
 asked = re.findall(r'"/static/([^"?]+)([^"]*)"', page)
 check("cada arquivo vem com a versão certa (senão o navegador fica com o velho)", asked and all(
     v == "?v=" + hashlib.sha256((STATIC / n).read_bytes()).hexdigest()[:8] for n, v in asked), asked)
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+print("\n16) as 24 horas do pedido e a semana dos presentes")
+Config.HIDRO["mode"] = "pago"
+NET.update(telegram="ok", instagram="ok", whapi="ok", calendar="ok")
+world.relay = "ok"
+forget()
+OVER = "As 24 horas deste pedido acabaram. Pra publicar de novo, faça outro pedido."
+doc = lambda s: orders.find(s)[1]  # noqa: E731
+
+
+def edit_order(s: str, **info) -> None:
+    """Muda campos do pedido guardado (None tira o campo): é assim que o tempo passa nos testes."""
+    def change(d):
+        for k, v in info.items():
+            d.pop(k, None) if v is None else d.__setitem__(k, v)
+        return d
+    state.change(orders._order(orders.find(s)[0]), change)
+
+
+s = bought(ANA)
+d, o = doc(s), look(s)
+check("um pedido novo tem prazo: 24 horas de quando o pagamento foi visto", d["until"] == d["at"] + 24 * 3600 == d["at"] + orders.WINDOW
+      and "live" not in d and "gift_until" not in d, d)
+check("a página recebe o relógio, o prazo e os presentes do pedido", abs(o["now"] - time.time()) < 5 and o["until"] == d["until"]
+      and o["over"] is False and o["gifts"]["until"] is None
+      and (o["price"], o["gifts"]["each"], o["gifts"]["people"], o["gifts"]["total"]) == ("20", "20", 5, "100"), o)
+o = look(secret())
+check("antes de pagar: sem prazo, com o preço e os presentes de agora", (o["until"], o["over"], o["price"], o["gifts"]["total"],
+      o["gifts"]["until"]) == (None, False, "20", "100", None) and abs(o["now"] - time.time()) < 5, o)
+NET["telegram"] = "refuse"
+publish(s, text="vai falhar")
+NET["telegram"] = "ok"
+c = on_air(s, "telegram")
+check("depois de uma recusa pode tentar de novo: gastou uma tentativa, não uma publicação", (c["st"], c["again"], c["left"])
+      == ("failed", True, 3) and publish(s, text="agora vai").status_code == 200 and on_air(s, "telegram")["left"] == 2, c)
+NET["whapi"] = "timeout_after"
+r = publish(s, "whatsapp", text="saiu?")
+NET["whapi"] = "ok"
+check("em dúvida não publica de novo antes de conferir", r.json().get("unknown") and publish(s, "whatsapp").json().get("unknown"), r.text)
+r = post("settle", s, channel="whatsapp", went_out="false")
+c = on_air(s, "whatsapp")
+check("depois de “não saiu” pode tentar de novo", r.status_code == 200 and (c["st"], c["again"], c["left"]) == ("failed", True, 3)
+      and publish(s, "whatsapp", text="agora saiu").status_code == 200, c)
+d = doc(s)
+check("a primeira vez no ar numa rede social abre a semana dos presentes", abs(d["live"] - time.time()) < 60
+      and d["gift_until"] == d["live"] + 7 * 86400 == d["live"] + orders.GIFT_WINDOW and look(s)["gifts"]["until"] == d["gift_until"], d)
+edit_order(s, live=d["live"] - 1000, gift_until=d["gift_until"] - 1000)
+wipe(on_air(s, "telegram")["iri"], {"X-Order": s})
+wipe(on_air(s, "whatsapp")["iri"], {"X-Order": s})
+kept = (doc(s)["live"], doc(s)["gift_until"])
+publish(s, text="de novo no ar")
+check("live e gift_until são escritos uma vez só, e apagar o anúncio não mexe neles", kept == (d["live"] - 1000, d["gift_until"] - 1000)
+      == (doc(s)["live"], doc(s)["gift_until"]) and on_air(s, "telegram")["st"] == "sent", doc(s))
+s = bought(BIA)
+publish(s, "gcal", title="Pedal", event_start="2027-01-10T08:00")
+check("só a agenda não abre a semana dos presentes", on_air(s, "gcal")["st"] == "sent" and "live" not in doc(s) and look(s)["gifts"]["until"] is None)
+
+s = bought(ANA)
+iri = publish(s, text="dentro do prazo").json()["iri"]
+edit_order(s, until=int(time.time()) - 1)
+read, real_blobs = [], main._blobs
+main._blobs = lambda *a, **k: read.append(1) or real_blobs(*a, **k)
+r = publish(s, "whatsapp", images=1)
+main._blobs = real_blobs
+check("depois das 24 horas: publicar é recusado com a frase certa, antes de ler os arquivos", r.status_code == 409
+      and r.json()["error"] == OVER and r.json().get("over") is True and not read and "whatsapp" not in look(s)["channels"], r.text)
+r = wipe(iri, {"X-Order": s})
+check("…e apagar também", r.status_code == 403 and r.json()["error"] ==
+      "As 24 horas deste pedido acabaram. Pra apagar agora, fale com quem cuida do sabiá." and on_air(s, "telegram")["st"] == "sent", r.text)
+o = look(s)
+check("a página sabe que acabou, e os presentes continuam abertos", o["over"] is True and o["channels"]["telegram"]["again"] is False
+      and o["gifts"]["open"] and o["until"] < o["now"], o)
+check("quem cuida do sabiá ainda apaga", wipe(iri, basic(ADMIN)).status_code == 200 and on_air(s, "telegram")["st"] == "deleted")
+r = publish(s, text="depois do prazo")
+check("apagado depois do prazo: não publica de novo com este pedido", r.status_code == 409 and r.json()["error"] == OVER
+      and sent_count("depois do prazo") == 0, r.text)
+payer = person(0x9001)
+s = bought(payer)
+NET["telegram"] = "refuse"
+publish(s)
+NET["telegram"] = "ok"
+edit_order(s, until=int(time.time()) - 1)
+have = world.coins.get(payer, 0)
+check("nada saiu: o dinheiro volta também depois das 24 horas", look(s)["refundable"] and post("refund", s).status_code == 200
+      and world.coins[payer] == have + 20 * COIN, look(s))
+real_sending = orders.Ticket.sending
+
+
+def late(by: int):
+    def sending(self, ref=""):
+        edit_order(s, until=int(time.time()) - by)       # o prazo acaba com a publicação no meio do caminho
+        return real_sending(self, ref)
+    return sending
+
+
+s = bought(ANA)
+orders.Ticket.sending = late(1)
+r = publish(s, text="começou no prazo")
+orders.Ticket.sending = real_sending
+check("uma publicação que começou antes do fim termina, e abre os presentes", r.status_code == 200 and sent_count("começou no prazo") == 1
+      and look(s)["gifts"]["open"] and "live" in doc(s) and look(s)["over"], r.text)
+s = bought(ANA)
+orders.Ticket.sending = late(orders.DEAD + 1)
+r = publish(s, text="tarde demais")
+orders.Ticket.sending = real_sending
+o = look(s)
+check("…mas nada passa do ponto sem volta 15 minutos depois do fim", r.status_code == 409 and r.json()["error"] == OVER
+      and sent_count("tarde demais") == 0 and o["channels"]["telegram"]["st"] == "failed"
+      and o["channels"]["telegram"]["again"] is False and o["refundable"], r.text)
+s = bought(ANA)
+NET["telegram"] = "timeout_after"
+publish(s, text="em dúvida no fim do prazo")
+NET["telegram"] = "ok"
+edit_order(s, until=int(time.time()) - 1)
+r = post("settle", s, channel="telegram", went_out="false")
+o = look(s)
+check("“não saiu” dito depois das 24 horas: aceito, sem prometer outra tentativa", r.status_code == 200
+      and o["channels"]["telegram"]["st"] == "failed" and o["channels"]["telegram"]["again"] is False and not o["refundable"]
+      and publish(s).json()["error"] == OVER, o)
+s = bought(ANA)
+NET["telegram"] = "timeout_after"
+publish(s, text="em dúvida, e saiu")
+NET["telegram"] = "ok"
+left_at = doc(s)["channels"]["telegram"]["at"] - 500
+edit_channel(s, "telegram", at=left_at)
+edit_order(s, until=int(time.time()) - 1)
+r = post("settle", s, channel="telegram", went_out="true")
+check("“saiu” dito depois das 24 horas: abre os presentes, contados de quando saiu", r.status_code == 200 and look(s)["gifts"]["open"]
+      and doc(s)["live"] == left_at and doc(s)["gift_until"] == left_at + 7 * 86400, doc(s))
+
+s = bought(ANA)
+publish(s)
+world.relay = "limit"
+post("gifts", s, to=BIA)
+world.relay = "ok"
+edit_order(s, gift_until=int(time.time()) - 1)
+have = {a: world.coins.get(a, 0) for a in (BIA, CAU)}
+r = post("gifts", s, to=CAU)
+check("escolher alguém depois de uma semana: recusado", r.status_code == 409 and r.json()["error"] ==
+      "O prazo pra dar os presentes deste anúncio acabou. Era de uma semana." and world.coins.get(CAU, 0) == have[CAU]
+      and len(look(s)["gifts"]["to"]) == 1 and world.coins.get(BIA, 0) == have[BIA], r.text)
+r = post("gifts", s)
+check("o presente escolhido a tempo e ainda não entregue sai depois do prazo", r.status_code == 200
+      and world.coins[BIA] == have[BIA] + 20 * COIN, r.text)
+g = look(s)["gifts"]
+check("a página vê o prazo fechado", g["open"] is False and g["why"] == "O prazo pra dar os presentes acabou."
+      and g["until"] == doc(s)["gift_until"] and g["to"][0]["st"] == "done", g)
+check("repetir quem já ganhou não é outro presente, nem erro", post("gifts", s, to=BIA).status_code == 200
+      and len(look(s)["gifts"]["to"]) == 1 and world.coins[BIA] == have[BIA] + 20 * COIN)
+edit_order(s, live=int(time.time()) - 8 * 86400, gift_until=None)
+check("sem gift_until anotado, vale a primeira vez no ar mais uma semana", post("gifts", s, to=CAU).status_code == 409
+      and look(s)["gifts"]["until"] == doc(s)["live"] + 7 * 86400 and not look(s)["gifts"]["open"])
+edit_order(s, live=int(time.time()) - 6 * 86400)
+check("…e dentro dela, dá", post("gifts", s, to=CAU).status_code == 200 and world.coins[CAU] == have[CAU] + 20 * COIN)
+pid = orders.find(s)[0]
+check("a lista de quem cuida traz os dois prazos", (row(pid)["until"], row(pid)["gift_until"]) == (doc(s)["until"], doc(s)["live"] + 7 * 86400), row(pid))
+
+s = bought(ANA)
+edit_order(s, until=None, value=str(50 * COIN), gift_each=str(4 * COIN), at=int(time.time()) - 40 * 86400)
+o = look(s)
+check("pedido de antes das 24 horas: sem prazo, com o preço e o presente que pagou", (o["until"], o["over"], o["price"],
+      o["gifts"]["each"], o["gifts"]["total"], o["gifts"]["until"]) == (None, False, "50", "4", "20", None), o)
+check("…publica quarenta dias depois", publish(s, "whatsapp", text="pedido antigo").status_code == 200)
+iri = publish(s, text="pedido antigo").json()["iri"]
+r = publish(s, text="pedido antigo")
+check("…uma publicação em cada rede, com a frase de antes", r.status_code == 409 and r.json()["error"] ==
+      "Um pagamento vale uma publicação em cada rede, e nesta já saiu." and on_air(s, "telegram")["left"] == 1, r.text)
+check("…apaga, e publica corrigido", wipe(iri, {"X-Order": s}).status_code == 200 and on_air(s, "telegram")["again"]
+      and wipe(publish(s, text="antigo corrigido").json()["iri"], {"X-Order": s}).status_code == 200)
+r = publish(s, text="antigo, a terceira")
+check("…duas publicações por rede, não três", r.status_code == 409 and "já publicou e corrigiu" in r.json()["error"]
+      and (on_air(s, "telegram")["left"], on_air(s, "telegram")["again"]) == (0, False), r.text)
+have = world.coins.get(BIA, 0)
+r = post("gifts", s, to=BIA)
+d = doc(s)
+check("…e os presentes dele não têm prazo nem mudam de valor", r.status_code == 200 and world.coins[BIA] == have + 4 * COIN
+      and "live" not in d and "gift_until" not in d and "until" not in d and look(s)["gifts"]["open"]
+      and look(s)["gifts"]["until"] is None and row(orders.find(s)[0])["until"] is None, d)
+
+a, b = bought(ANA), bought(BIA)
+publish(a, "instagram", images=1, caption="mesma legenda, no mesmo minuto")
+NET["instagram"] = "timeout_before"
+r = publish(b, "instagram", images=1, caption="mesma legenda, no mesmo minuto")
+NET["instagram"] = "ok"
+check("dois pedidos, a mesma legenda, o segundo sem resposta e sem sair: não fica no ar com o post do primeiro",
+      r.json().get("unknown") and on_air(b, "instagram")["st"] == "unknown" and not look(b)["gifts"]["open"]
+      and "live" not in doc(b), r.text)
+check("…nem quando pergunta de novo", post("settle", b, channel="instagram").json().get("unknown"))
+age(b, 3600)
+r = post("settle", b, channel="instagram")
+check("…e depois de cinco minutos fica sabendo que não saiu, e pode tentar de novo", r.status_code == 200
+      and on_air(b, "instagram")["st"] == "failed" and on_air(b, "instagram")["again"] and not look(b)["gifts"]["open"], r.text)
+pid = orders.find(a)[0]
+client.post("/api/orders/release", data={"payment": pid, "channel": "instagram"}, headers=basic(ADMIN))
+NET["instagram"] = "timeout_before"
+r = publish(a, "instagram", images=1, caption="mesma legenda, no mesmo minuto")
+NET["instagram"] = "ok"
+check("a segunda publicação de um pedido não fica com o post da primeira", r.json().get("unknown")
+      and on_air(a, "instagram")["st"] == "unknown" and on_air(a, "instagram")["url"] == "", r.text)
+first = {"order": pid, "channel": "instagram", "mark": "aaaaaaaaaaaa"}
+check("um post tem um dono só, pra sempre", orders.take("M99999", first) and orders.take("M99999", first)
+      and not orders.take("M99999", {**first, "mark": "bbbbbbbbbbbb"}) and not orders.take("M99999", {**first, "order": "0" * 64 + "-0"})
+      and state.read("taken/m99999") == first)
+check("…e quem pergunta “é meu?” ouve não: de outro pedido, de outra tentativa do mesmo, ou do dataset",
+      orders.free(first)({"id": "M99999"}) and not orders.free({**first, "mark": "bbbbbbbbbbbb"})({"id": "M99999"})
+      and not orders.free({**first, "order": "0" * 64 + "-0"})({"id": "M99999"}) and orders.free(first)({"id": "M100000"})
+      and not orders.free(first, frozenset({"M100000"}))({"id": "M100000"}))
+a, b = bought(ANA), bought(BIA)
+NET["instagram"], IG["stuck"], IG["blind"] = "timeout_after", "FINISHED", True
+publish(a, "instagram", images=1, caption="um post só, dois pedidos em dúvida")
+NET["instagram"] = "timeout_before"
+publish(b, "instagram", images=1, caption="um post só, dois pedidos em dúvida")
+NET["instagram"], IG["stuck"], IG["blind"] = "ok", "", False
+both = (on_air(a, "instagram")["st"], on_air(b, "instagram")["st"])
+r = post("settle", b, channel="instagram")
+check("dois pedidos em dúvida e um post só: o primeiro a perguntar fica com ele, e os presentes abrem", both == ("unknown", "unknown")
+      and on_air(b, "instagram")["st"] == "sent" and on_air(b, "instagram")["url"].endswith(f"/M{len(MEDIA)}/")
+      and look(b)["gifts"]["open"], (both, r.text))
+age(a, 3600)
+r = post("settle", a, channel="instagram")
+check("…e o segundo fica sabendo que não saiu, com os presentes fechados", r.status_code == 200
+      and on_air(a, "instagram")["st"] == "failed" and not look(a)["gifts"]["open"] and "live" not in doc(a), r.text)
+publish(basic(ADMIN), "instagram", images=1, caption="de quem cuida, sem pedido")
+b = bought(BIA)
+NET["instagram"] = "timeout_before"
+r = publish(b, "instagram", images=1, caption="de quem cuida, sem pedido")
+NET["instagram"] = "ok"
+age(b, 3600)
+check("um post publicado sem pedido nunca vira o de um pedido", r.json().get("unknown")
+      and post("settle", b, channel="instagram").status_code == 200 and on_air(b, "instagram")["st"] == "failed"
+      and not look(b)["gifts"]["open"], r.text)
+for mode, want in (("livre", {"mode": "livre", "closed": ""}),
+                   ("senha", {"mode": "senha", "closed": "Publicar está fechado: por enquanto, só quem cuida do sabiá publica."})):
+    Config.HIDRO["mode"] = mode
+    cfg = client.get("/api/config").json()
+    check(f"modo {mode}: /api/config é o de antes, chave por chave", cfg["access"] == want and sorted(cfg) == [
+        "access", "alt_ai", "channels", "dry_run", "ig_user", "manage_token", "media", "using_gcs"], cfg)
+Config.HIDRO["mode"] = "livre"
+before = set(files())
+r = publish(text="modo livre, como sempre")
+check("modo livre: publica sem pedido e sem anotar pedido, dono de post nem moeda criada, como sempre", r.status_code == 200
+      and sent_count("modo livre, como sempre") == 1
+      and not [f for f in set(files()) - before if f.startswith(("orders/", "taken/", "mint/"))], (r.text, set(files()) - before))
+Config.HIDRO["mode"] = "pago"
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+print("\n17) criar as moedas que faltam")
+coin._nap = lambda s: None            # nos testes ninguém espera de verdade
+MKEY = coin._mint_key()
+COMING = "As moedas deste presente estão a caminho. Volte em um minuto."
+NOT_YET = "As moedas deste presente ainda não estão prontas. Volte em um minuto."
+TOMORROW = "O sabiá já deu todos os presentes que podia hoje. Este está anotado: volte amanhã e toque em Tentar de novo."
+BROKE = "A conta do sabiá está sem moedas pra isso agora. Fale com quem cuida dele."
+DAY_OVER = "O dimdim já fez todos os envios de hoje pro sabiá. Tente de novo amanhã."
+LATE = "O dimdim não respondeu a tempo. Espere uns 2 minutos e tente de novo."
+FIVE = [BIA, CAU, DEO, EVA, GIL]
+made = lambda n: [v for _, v, _ in world.minted[n:]]  # noqa: E731
+signed = lambda p: len({m["nonce"] for m in world.mint_posts[p:]})  # noqa: E731
+done = lambda s: [g["st"] for g in look(s)["gifts"]["to"]]  # noqa: E731
+
+
+def on_air_order(who=ANA) -> str:
+    s = bought(who)
+    publish(s)
+    return s
+
+
+def account(have: int) -> tuple:
+    """A conta do sabiá com tantas moedas, nenhum pedido de criar moedas vivo, e o dia do banco
+    começando (400 pra criar). Devolve onde as listas do mundo estavam."""
+    world.mint = world.relay = "ok"
+    world.mint_days.clear()
+    world.land()
+    world.ahead(coin.MINT_LIFE + coin.MINT_GRACE + 5)     # o que estava assinado e não entrou, venceu
+    world.head += coin.CONFIRM + 1                       # …e o que entrou está fundo na rede
+    world.coins[SABIA] = have * COIN
+    return len(world.minted), len(world.mint_posts)
+
+
+def again(s: str, i: int = 0) -> None:
+    """Passou o tempo de espera de um envio que ficou sem resposta."""
+    orders._slot(orders.find(s)[0], i, at=int(time.time()) - orders.RESEND - 1)
+
+
+check("configuração: minter é um endereço, ou vazio", not coin.problem() and coin.minter().lower() == MINTER
+      and Config.HIDRO.update(minter="0x123") is None and "minter" in coin.problem()
+      and Config.HIDRO.update(minter="") is None and not coin.problem() and coin.minter() == ""
+      and Config.HIDRO.update(minter=MINTER) is None, coin.problem())
+check("o arquivo do repositório: modo livre, 20 pra publicar, 20 pra cada uma de 5 pessoas, e sem criar moedas",
+      (lambda f: (f["mode"], f["price"], f["gift_each"], f["gift_people"], f["minter"]))(
+          json.loads((Path(main.APP_DIR) / "hidroreais.json").read_text(encoding="utf-8"))) == ("livre", "20", "20", 5, ""))
+s = on_air_order()
+n, p = account(200)
+reads, real_read = [], state.read
+state.read = lambda key: reads.append(key) or real_read(key)
+r = post("gifts", s, to=FIVE)
+state.read = real_read
+check("saldo bastante: não cria nada, nem olha o pedido de criar guardado", r.status_code == 200 and made(n) == []
+      and len(world.mint_posts) == p and not [k for k in reads if k.startswith("mint/")] and world.coins[SABIA] == 100 * COIN
+      and done(s) == ["done"] * 5, (r.text, reads))
+s = on_air_order()
+n, p = account(20)
+r = post("gifts", s, to=FIVE)
+rec = state.read(MKEY)
+check("faltou: cria uma vez só, exatamente o que falta pros presentes do pedido, e entrega", r.status_code == 200
+      and made(n) == [80 * COIN] and world.coins[SABIA] == 0 and done(s) == ["done"] * 5 and len(world.mint_posts) == p + 1, (made(n), r.text))
+check("o pedido de criar fica guardado, com a transação", rec["amount"] == str(80 * COIN) and rec["hash"].startswith("0x")
+      and rec["account"] == coin.account() and rec["minter"].lower() == MINTER and rec["nonce"] == world.mint_posts[-1]["nonce"]
+      and set(rec) == {"account", "minter", "nonce", "amount", "validBefore", "signature", "at", "hash"}
+      and MKEY == f"mint/{coin.setting('chain')}/{SABIA[2:]}", rec)
+check("…e o que vai ao dimdim são cinco textos", set(world.mint_posts[-1]) == {"account", "amount", "validBefore", "nonce", "signature"}
+      and all(isinstance(v, str) for v in world.mint_posts[-1].values()), world.mint_posts[-1])
+s = on_air_order()
+n, p = account(30)
+r = post("gifts", s, to=FIVE)
+check("com 30 na conta: cria 70", r.status_code == 200 and made(n) == [70 * COIN] and world.coins[SABIA] == 0, made(n))
+s = on_air_order()
+n, p = account(0)
+start = {a: world.coins.get(a, 0) for a in FIVE}
+together(5, lambda i: post("gifts", s, to=FIVE))
+post("gifts", s)
+check("cinco toques juntos no mesmo pedido: uma criação só, do que falta", made(n) == [100 * COIN] and signed(p) == 1
+      and all(world.coins[a] == start[a] + 20 * COIN for a in FIVE) and world.coins[SABIA] == 0 and done(s) == ["done"] * 5,
+      ([v // COIN for v in made(n)], signed(p), done(s)))
+x, y = on_air_order(ANA), on_air_order(BIA)
+n, p = account(0)
+others = [CAU, DEO, EVA, GIL, FIA]
+coin._nap = lambda s: world.ahead(s)  # enquanto um espera, a rede anda
+for _ in range(12):
+    together(2, lambda i: post("gifts", (x, y)[i], to=others))
+    if done(x) == done(y) == ["done"] * 5:
+        break
+    # os dois pedidos podem mandar juntos as últimas moedas da conta: o dimdim de verdade recusa um
+    # deles, o de mentira estoura, e esse envio fica "sem resposta" até a espera passar
+    for o in (x, y):
+        for i, st in enumerate(done(o)):
+            if st == "sent":
+                again(o, i)
+coin._nap = lambda s: None
+check("dois pedidos juntos e a conta vazia: o que se cria soma exatamente o que os dois dão", sum(made(n)) == 200 * COIN
+      and world.coins[SABIA] == 0 and done(x) == done(y) == ["done"] * 5, ([v // COIN for v in made(n)], done(x), done(y)))
+
+s = on_air_order()
+n, p = account(0)
+world.mint = "timeout_after"
+r = post("gifts", s, to=[BIA, CAU])
+world.mint = "ok"
+check("o dimdim criou e não respondeu: avisa pra esperar, e o presente fica a caminho", r.status_code == 409 and r.json()["error"] == LATE
+      and done(s) == ["sent", "waiting"] and made(n) == [40 * COIN], r.text)
+again(s)
+r = post("gifts", s)
+check("…a nova tentativa entrega sem criar de novo", r.status_code == 200 and made(n) == [40 * COIN] and signed(p) == 1
+      and done(s) == ["done", "done"] and world.coins[SABIA] == 0, (made(n), r.text))
+s = on_air_order()
+n, p = account(0)
+world.mint = "timeout_before"
+r = post("gifts", s, to=[BIA, CAU])
+world.mint = "ok"
+rec = state.read(MKEY)
+check("o pedido de criar não chegou no dimdim: fica guardado, sem transação", r.status_code == 409 and r.json()["error"] == LATE
+      and made(n) == [] and rec["amount"] == str(40 * COIN) and rec["hash"] == "", (r.text, rec))
+again(s)
+r = post("gifts", s)
+check("…e a nova tentativa manda o MESMO pedido, sem assinar outro", r.status_code == 200 and made(n) == [40 * COIN]
+      and len(world.mint_posts) == p + 2 and world.mint_posts[-1] == world.mint_posts[p] and signed(p) == 1
+      and state.read(MKEY)["hash"].startswith("0x") and done(s) == ["done", "done"], (made(n), r.text))
+s = on_air_order()
+n, p = account(0)
+have = world.coins.get(BIA, 0)
+world.mint = "slow"
+r = post("gifts", s, to=BIA)
+check("as moedas criadas ainda não entraram: “a caminho”, e o presente fica anotado", r.status_code == 409
+      and r.json()["error"] == COMING and done(s) == ["waiting"] and made(n) == [], r.text)
+r = post("gifts", s)
+check("…tentar de novo não assina outro pedido", r.status_code == 409 and r.json()["error"] == COMING and signed(p) == 1
+      and len(world.mint_posts) == p + 2 and made(n) == [], r.text)
+world.land()
+world.mint = "ok"
+r = post("gifts", s)
+check("…e quando entram, o presente sai: nada se perdeu, nada foi criado duas vezes", r.status_code == 200 and made(n) == [20 * COIN]
+      and world.coins[BIA] == have + 20 * COIN and signed(p) == 1, (made(n), r.text))
+s = on_air_order()
+n, p = account(0)
+world.mint = "error_after"
+r = post("gifts", s, to=BIA)
+world.mint = "ok"
+rec = state.read(MKEY)
+check("o dimdim recusou: o pedido de criar continua guardado (foi assinado, e alguém pode entregá-lo)", r.status_code == 409
+      and "não aceitou o envio" in r.json()["error"] and rec["nonce"] == world.mint_posts[-1]["nonce"] and made(n) == []
+      and done(s) == ["waiting"], (r.text, rec))
+world.land()                          # alguém entregou ao contrato por conta própria
+r = post("gifts", s)
+check("…e quando as moedas entram assim mesmo, o presente sai sem criar de novo", r.status_code == 200 and made(n) == [20 * COIN]
+      and signed(p) == 1 and state.read(MKEY)["nonce"] == rec["nonce"] and world.coins[SABIA] == 0, (made(n), r.text))
+
+s = on_air_order()
+n, p = account(0)
+world.mint = "timeout_before"
+post("gifts", s, to=BIA)              # assinado, e nunca chegou
+rec = state.read(MKEY)
+world.mint = "ok"
+world.ahead(coin.MINT_LIFE + coin.MINT_GRACE - 10)
+again(s)
+r = post("gifts", s)
+check("um pedido de criar que nunca entrou não é trocado um segundo antes de vencer", r.status_code == 409
+      and r.json()["error"] == COMING and state.read(MKEY)["nonce"] == rec["nonce"] and signed(p) == 1
+      and len(world.mint_posts) == p + 1 and made(n) == [], (r.text, len(world.mint_posts) - p))
+world.ahead(11)
+r = post("gifts", s)
+check("…e depois de vencido, sim: assina outro, do que falta", r.status_code == 200 and state.read(MKEY)["nonce"] != rec["nonce"]
+      and made(n) == [20 * COIN] and signed(p) == 2 and world.coins[SABIA] == 0, (made(n), r.text))
+x, y = on_air_order(ANA), on_air_order(BIA)
+n, p = account(0)
+post("gifts", x, to=CAU)              # cria 20 e entrega
+top = world.head
+r = post("gifts", y, to=CAU)
+check("um pedido de criar já usado só é trocado quando está 3 blocos fundo: antes disso, espera (e não diz que há moedas a caminho)",
+      r.status_code == 409 and r.json()["error"] == NOT_YET and signed(p) == 1 and made(n) == [20 * COIN]
+      and len(world.mint_posts) == p + 1, r.text)
+world.head = top + coin.CONFIRM - 1
+r = post("gifts", y)
+check("…com 2 blocos por cima, ainda espera", r.status_code == 409 and signed(p) == 1 and made(n) == [20 * COIN], r.text)
+world.head = top + coin.CONFIRM
+r = post("gifts", y)
+check("…com 3, cria o que falta", r.status_code == 200 and made(n) == [20 * COIN, 20 * COIN] and signed(p) == 2 and done(y) == ["done"], made(n))
+
+s = on_air_order()
+n, p = account(0)
+day = (world._today(), SABIA)
+used = world.mint_days.get(day, 0)
+world.mint_days[day] = world.mint_limit - 30 * COIN
+have = {a: world.coins.get(a, 0) for a in (BIA, CAU, DEO)}
+r = post("gifts", s, to=[BIA, CAU, DEO])
+check("o banco só deixa criar 30 hoje: cria os 30, que cobrem o primeiro presente", made(n) == [30 * COIN]
+      and world.coins[BIA] == have[BIA] + 20 * COIN and world.coins[CAU] == have[CAU] and r.status_code == 409, (made(n), r.text))
+world.head += coin.CONFIRM
+r = post("gifts", s)
+check("…e quando o que sobra não cobre o próximo, não assina nada: fica pro outro dia", r.status_code == 409 and r.json()["error"] == TOMORROW
+      and signed(p) == 1 and made(n) == [30 * COIN] and done(s) == ["done", "waiting", "waiting"]
+      and world.coins[CAU] == have[CAU], (r.text, done(s)))
+world.mint_days[day] = used + 30 * COIN
+r = post("gifts", s)
+check("…no outro dia, cria só o que falta", r.status_code == 200 and made(n) == [30 * COIN, 30 * COIN] and world.coins[SABIA] == 0
+      and done(s) == ["done"] * 3, (made(n), r.text))
+for how, words in (("cap", TOMORROW), ("limit", DAY_OVER), ("off", BROKE)):
+    s = on_air_order()
+    n, p = account(0)
+    have = world.coins.get(BIA, 0)
+    world.mint = how
+    r = post("gifts", s, to=BIA)
+    world.mint = "ok"
+    check(f"criar moedas com o defeito “{how}”: a frase certa, e o presente fica anotado", r.status_code == 409
+          and r.json()["error"] == words and done(s) == ["waiting"] and world.coins.get(BIA, 0) == have and made(n) == []
+          and len(world.mint_posts) == p + (how == "limit"), (r.text, done(s)))
+s = on_air_order()
+n, p = account(0)
+world.mint = "timeout_before"
+post("gifts", s, to=BIA)
+world.mint = "off"                    # o banco tirou o limite com um pedido de criar já assinado
+again(s)
+r = post("gifts", s)
+check("o contrato não deixa mais a conta criar (NotAllowed): “sem moedas”, e nada novo é assinado", r.status_code == 409
+      and r.json()["error"] == BROKE and signed(p) == 1 and made(n) == [], r.text)
+coin._checked = 0.0
+r = client.get("/api/order", headers={"X-Order": secret()})
+listed = client.get("/api/orders", headers=basic(ADMIN)).json()
+check("…e sem limite no banco ninguém novo paga: fecha, com o motivo pra quem cuida", r.status_code == 409 and "limite" in r.text
+      and "limite" in listed["closed"] and listed["mintable"] == "0", (r.text, listed["closed"]))
+world.mint, world.about, coin._checked = "ok", {"selfMinter": None}, 0.0
+r = client.get("/api/order", headers={"X-Order": secret()})
+check("dimdim sem o caminho de criar moedas: fecha também", r.status_code == 409 and "não cria moedas" in r.text, r.text)
+world.about, coin._checked = {}, 0.0
+listed = client.get("/api/orders", headers=basic(ADMIN)).json()
+check("quem cuida vê quanto ainda dá pra criar hoje", listed["closed"] == "" and listed["mintable"] == coin.text(world._left(SABIA))
+      and client.get("/api/order", headers={"X-Order": secret()}).status_code == 200, listed["mintable"])
+Config.HIDRO["minter"], coin._checked = "", 0.0
+world.about = {"selfMinter": None}
+listed = client.get("/api/orders", headers=basic(ADMIN)).json()
+s = on_air_order()
+n, p = account(0)
+r = post("gifts", s, to=BIA)
+check("sem minter no arquivo: vale só o saldo, como antes (“sem moedas”), e a cobrança não fecha por isso", listed["closed"] == ""
+      and listed["mintable"] is None and r.status_code == 409 and r.json()["error"] == BROKE and done(s) == ["waiting"]
+      and len(world.mint_posts) == p, (listed["closed"], r.text))
+Config.HIDRO["minter"], world.about, coin._checked = MINTER, {}, 0.0
+check("…e com ele de volta, o presente sai", post("gifts", s).status_code == 200 and made(n) == [20 * COIN])
+
+payer = person(0x9100)
+s = bought(payer)
+n, p = account(5)
+have = world.coins.get(payer, 0)
+r = post("refund", s)
+check("uma devolução sem saldo também cria o que falta", r.status_code == 200 and made(n) == [15 * COIN]
+      and world.coins[payer] == have + 20 * COIN and world.coins[SABIA] == 0, (made(n), r.text))
+n, p = account(0)
+coin._top_up(20 * COIN)
+world.head += coin.CONFIRM
+world.lag[coin.setting("rpc")[0]] = coin.CONFIRM + 2      # este nó ainda não viu as moedas criadas
+forget()
+try:
+    coin._top_up(20 * COIN)
+    said = "criou ou deixou passar"
+except coin.Trouble as exc:
+    said = str(exc)
+world.lag.clear()
+check("um nó atrasado (que ainda não viu as moedas criadas) não faz criar de novo", said == COMING and made(n) == [20 * COIN]
+      and signed(p) == 1, (said, made(n)))
+forget()
+check("…e com a rede em dia, o saldo já basta", coin._top_up(20 * COIN) is None and made(n) == [20 * COIN])
+s = on_air_order()
+n, p = account(20)
+start = {a: world.coins.get(a, 0) for a in FIVE}
+world.relay = "slow"                  # o dimdim aceita, e o envio só entra na rede no bloco seguinte
+r = post("gifts", s, to=FIVE)
+world.relay = "ok"
+check("envios aceitos e ainda fora da rede não contam como saldo: cria o que falta de verdade", r.status_code == 200
+      and made(n) == [80 * COIN] and len(world.transfer_wait) == 5 and done(s) == ["sent"] * 5, (made(n), r.text))
+world.land()
+check("…e todos entram, sem a moeda recusar nenhum", not world.dropped and world.coins[SABIA] == 0
+      and all(world.coins[a] == start[a] + 20 * COIN for a in FIVE) and done(s) == ["done"] * 5, (world.dropped, done(s)))
+# ── o que a revisão achou (cada um falhava antes do conserto) ─────────────────────────────────
+s = on_air_order()
+n, p = account(20)                    # o caso comum: na conta está o pagamento deste pedido
+pid = orders.find(s)[0]
+real_deliver, orders.deliver = orders.deliver, lambda *a, **k: None
+post("gifts", s, to=FIVE)             # as cinco pessoas já escolhidas (uma gravação só); falta mandar
+orders.deliver = real_deliver
+real_spent, crossed = coin.spent, []
+
+
+def crossing(nonce):
+    """Outro toque (outra aba) manda o primeiro presente, inteiro, bem quando este acabou de olhar por ele."""
+    got = real_spent(nonce)
+    if not crossed and nonce == coin.once(f"{pid}:0"):
+        crossed.append(1)
+        assert orders._reserve(pid, 0, 0)
+        orders._slot(pid, 0, hash=coin.send(BIA, 20 * COIN, nonce))
+    return got
+
+
+coin.spent = crossing
+r = post("gifts", s)
+coin.spent = real_spent
+post("gifts", s)
+check("dois toques que se cruzam, com o pagamento do pedido na conta: cria só os 80 que faltam, e nada sobra",
+      r.status_code == 200 and made(n) == [80 * COIN] and world.coins[SABIA] == 0 and done(s) == ["done"] * 5,
+      ([v // COIN for v in made(n)], world.coins[SABIA] // COIN, done(s)))
+coin._nap = lambda s: world.ahead(s)  # enquanto um espera, a rede anda
+rounds = []
+for _ in range(6):
+    s = on_air_order()
+    n, p = account(20)
+    codes = [r.status_code for r in together(5, lambda i: post("gifts", s, to=FIVE))]
+    for _ in range(4):
+        if done(s) == ["done"] * 5:
+            break
+        for i, st in enumerate(done(s)):
+            if st == "sent":
+                again(s, i)
+        post("gifts", s)
+    rounds.append((sum(made(n)) // COIN, world.coins[SABIA] // COIN, done(s).count("done"), 500 in codes))
+check("cinco toques juntos com o pagamento na conta, seis vezes: sempre os 80 que faltam, sem a moeda recusar envio",
+      all(x == (80, 0, 5, False) for x in rounds), rounds)
+s = on_air_order()
+n, p = account(20)
+r = post("gifts", s, to=[BIA, CAU, DEO])
+r2 = post("gifts", s, to=[EVA, GIL])  # logo em seguida: a criação anterior entrou agora, e as moedas dela já foram
+coin._nap = lambda s: None
+check("mais presentes logo depois dos primeiros: no mesmo toque espera a criação anterior ficar funda, cria o resto e entrega",
+      r.status_code == r2.status_code == 200 and made(n) == [40 * COIN, 40 * COIN] and signed(p) == 2
+      and done(s) == ["done"] * 5 and world.coins[SABIA] == 0, (r2.text[:160], [v // COIN for v in made(n)], done(s)))
+check("a frase de quem espera o outro dia diz o que fazer, e não promete que algo sai sozinho",
+      coin.TOMORROW == "O sabiá já deu todos os presentes que podia hoje. Este está anotado: volte amanhã e toque em Tentar de novo.",
+      coin.TOMORROW)
+s = on_air_order()
+n, p = account(0)
+world.mint = "cap"
+r = post("gifts", s, to=BIA)
+world.mint = "ok"
+world.mint_days.clear()               # no outro dia o banco deixa criar de novo…
+world.ahead(86400)
+before = len(world.mint_posts)
+seen = [look(s)["gifts"]["to"][0]["st"] for _ in range(3)]
+check("o presente que esperou o outro dia não sai sozinho (ninguém pediu nada, nada foi criado)…",
+      r.status_code == 409 and r.json()["error"] == coin.TOMORROW and seen == ["waiting"] * 3 and len(world.mint_posts) == before, (r.text, seen))
+check("…sai quando a pessoa volta e toca em Tentar de novo, como a frase diz", post("gifts", s).status_code == 200
+      and done(s) == ["done"] and made(n) == [20 * COIN], done(s))
+payer = person(0x9101)
+s = bought(payer)
+n, p = account(0)
+have = world.coins.get(payer, 0)
+world.mint = "cap"
+r = post("refund", s)
+check("devolução com o limite do dia gasto: a frase é da devolução, não de presente, e diz o que fazer", r.status_code == 409
+      and r.json()["error"] == "O sabiá não consegue devolver hoje. A devolução está anotada: volte amanhã e tente de novo."
+      and look(s)["returned"]["st"] == "waiting" and world.coins.get(payer, 0) == have, r.text)
+world.mint = "slow"
+r = post("refund", s)
+check("…com as moedas criadas ainda fora da rede, também", r.status_code == 409
+      and r.json()["error"] == "As moedas da devolução estão a caminho. Volte em um minuto." and "presente" not in r.text, r.text)
+world.land()
+world.mint = "ok"
+r = post("refund", s)
+check("…e quando elas entram e a pessoa tenta de novo, o dinheiro volta", r.status_code == 200 and made(n) == [20 * COIN]
+      and world.coins[payer] == have + 20 * COIN and look(s)["returned"]["st"] == "done", (r.text, made(n)))
+listed = client.get("/api/orders", headers=basic(ADMIN)).json()
+check("quem cuida vê por que contrato o sabiá NO AR cria moedas (é o que o conferir compara com o arquivo)",
+      listed.get("minter") == coin.checksum(MINTER), listed.get("minter"))
+account(0)
 
 print("\n" + ("TUDO PASSOU" if not FAILURES else f"{len(FAILURES)} FALHAS: {FAILURES}"))
 sys.exit(1 if FAILURES else 0)

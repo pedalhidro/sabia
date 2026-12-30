@@ -13,7 +13,10 @@ Pagar abre um dimdim de mentira; o anúncio "publicado" não sai daqui. A senha 
         500_after, refuse_after (Instagram: diz que recusou, e publicou), gone (só ao apagar, em
         telegram e calendar)
     curl -d relay=limit …   (o dimdim recusa os envios; também busy, timeout_before, timeout_after,
-        error_after, ok)
+        error_after, slow (o envio só entra na rede no próximo bloco), ok)
+    curl -d mint=cap …      (criar as moedas dos presentes: ok, off (o banco tirou o limite), cap (o
+        limite do dia acabou), limit (o dimdim já fez os envios do dia), timeout_before,
+        timeout_after, error_after e slow (as moedas só entram no próximo bloco))
     curl -d down=1 …        (a rede da moeda some; dimdim_down=1, o dimdim)
     curl -d mode=senha …    (livre, senha, pago) · curl -d slow=5 … (segundos por publicação)
 """
@@ -35,7 +38,8 @@ from pathlib import Path
 APP = Path(__file__).resolve().parent
 TMP = Path(tempfile.mkdtemp(prefix="sabia-fakes-"))
 RULES = json.loads((APP / "hidroreais.json").read_text(encoding="utf-8"))
-RULES.update(mode="pago", start_block=1, rpc=["https://no.example", "https://outro.example"], app="https://dimdim.example",
+MINTER = "0x6666666666666666666666666666666666666666"   # o contrato que cria moedas, de mentira
+RULES.update(mode="pago", start_block=1, minter=MINTER, rpc=["https://no.example", "https://outro.example"], app="https://dimdim.example",
              api="https://api.example")
 (TMP / "hidroreais.json").write_text(json.dumps(RULES), encoding="utf-8")
 KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"   # chave pública de teste
@@ -84,7 +88,7 @@ class World:
             *({"address": coin.checksum(a), "name": n, "wallets": []}
               for a, n in ((BIA, "Bia"), (CAU, "Cau"), (DEO, "Deo"), (EVA, "Eva"), (FIA, "Bia "), (GIL, None)))]
         self.down = self.dimdim_down = False
-        self.relay = "ok"             # ok | limit | busy | timeout_before | timeout_after | error_after
+        self.relay = "ok"             # ok | limit | busy | timeout_before | timeout_after | error_after | slow
         self.relayed: list = []
         self.asked = self.looks = 0
         self.wrong_token = False
@@ -92,13 +96,122 @@ class World:
         self.hidden = 0               # blocos mais novos que o nó anuncia mas ainda não mostra
         self.quirk: dict = {}         # nó → o que ele faz com os registros antes de responder
         self.count = itertools.count(1)
+        self.skew = 0.0               # quanto o relógio da rede está adiante do desta máquina
+        self.moves: list = []         # (bloco, conta, quanto entrou ou saiu): o saldo num bloco passado
+        self.used_at: dict = {}       # número de uso único → bloco em que foi usado
+        self.mint = "ok"              # ok | off | cap | limit | timeout_before | timeout_after | error_after | slow
+        self.mint_limit = 400 * COIN  # o que o banco deixa cada conta criar por dia
+        self.minted: list = []        # (conta, quanto, número): as moedas criadas, na ordem
+        self.mint_posts: list = []    # tudo que chegou em /relay/mint, aceito ou não
+        self.mint_sent: dict = {}     # número → (corpo, transação) do que o dimdim aceitou
+        self.mint_wait: list = []     # aceito, mas só entra na rede em land()
+        self.mint_days: dict = {}     # dia → quanto a conta já criou nele
+        self.lag: dict = {}           # nó → quantos blocos ele está atrás dos outros
+        self.transfer_wait: list = [] # envios aceitos (relay = slow) que só entram na rede em land()
+        self.dropped: list = []       # …e os que a moeda recusou ao entrar, por falta de saldo
 
-    def pay(self, who, amount="50", text="", to=SABIA, memo_by=None, memo_to=None, memo_at=None, bury=5):
+    def clock(self) -> float:
+        return time.time() + self.skew
+
+    def ahead(self, seconds: float) -> None:
+        """O tempo passa na rede: o relógio dela e um bloco a cada 5 s."""
+        with self.lock:
+            self.skew += seconds
+            self.head += max(int(seconds // 5), 1)
+
+    def at(self, tag, top=None) -> int:
+        top = self.head if top is None else top
+        return top if tag in ("latest", None) else min(int(tag, 16), top)
+
+    def balance(self, who: str, block: int) -> int:
+        return self.coins.get(who, 0) - sum(d for b, a, d in self.moves if a == who and b > block)
+
+    def _today(self) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(self.clock()))
+
+    def _left(self, who: str) -> int:
+        if self.mint in ("off", "cap"):
+            return 0
+        return max(self.mint_limit - self.mint_days.get((self._today(), who), 0), 0)
+
+    def _land(self, r: dict) -> bool:
+        """O contrato cria as moedas, se o pedido ainda vale e cabe no dia."""
+        who, amount, nonce = r["account"].lower(), int(r["amount"]), bytes.fromhex(r["nonce"][2:])
+        if nonce in self.used_at or self.clock() >= int(r["validBefore"]) or amount > self._left(who):
+            return False
+        self.head += 1
+        self.used_at[nonce] = self.head
+        self.coins[who] = self.coins.get(who, 0) + amount
+        self.moves.append((self.head, who, amount))
+        self.mint_days[(self._today(), who)] = self.mint_days.get((self._today(), who), 0) + amount
+        self.minted.append((who, amount, nonce))
+        return True
+
+    def land(self) -> int:
+        """O próximo bloco: entra o que estava esperando (slow), ou o que alguém entregou por conta
+        própria depois de o dimdim recusar (error_after)."""
+        with self.lock:
+            waiting, self.mint_wait = self.mint_wait, []
+            landed = sum(self._land(r) for r in waiting)
+            moving, self.transfer_wait = self.transfer_wait, []
+            if moving:
+                self.head += 1
+            for nonce, a, b, value in moving:
+                if self.coins.get(a, 0) < value:
+                    self.used.discard(nonce)          # a moeda não deixa ficar negativo: este não entrou
+                    self.dropped.append((b, value))
+                    continue
+                self.used_at[nonce] = self.head
+                self.coins[a] -= value
+                self.coins[b] = self.coins.get(b, 0) + value
+                self.moves += [(self.head, a, -value), (self.head, b, value)]
+                self.relayed.append((b, value))
+            return landed
+
+    def _mint(self, r):
+        """O que o dimdim e o contrato SelfMinter fazem com um pedido de criar moedas."""
+        from coincurve import PublicKey
+        self.mint_posts.append(dict(r))
+        if self.mint == "timeout_before":
+            raise coin.Trouble("não respondeu")
+        if self.mint == "limit":
+            return {"error": "daily limit reached"}
+        assert all(isinstance(r[k], str) for k in ("account", "amount", "validBefore", "nonce", "signature")), r
+        nonce, seal, who = bytes.fromhex(r["nonce"][2:]), bytes.fromhex(r["signature"][2:]), r["account"].lower()
+        body = tuple(sorted(r.items()))
+        if nonce in self.mint_sent:
+            return {"hash": self.mint_sent[nonce][1]} if self.mint_sent[nonce][0] == body \
+                else {"error": "this nonce was already used for something else"}
+        digest = coin.mint_digest(MINTER, who, int(r["amount"]), int(r["validBefore"]), nonce)
+        signer = PublicKey.from_signature_and_message(seal[:64] + bytes([seal[64] - 27]), digest, hasher=None)
+        if "0x" + coin.keccak(signer.format(compressed=False)[1:])[-20:].hex() != who:
+            return {"error": "execution reverted: InvalidSignature"}
+        if self.mint == "off" or not self.mint_limit:
+            return {"error": "execution reverted: NotAllowed"}
+        if nonce in self.used_at or self.clock() >= int(r["validBefore"]):
+            return {"error": "authorization is used or expired"}
+        if int(r["amount"]) > self._left(who):
+            return {"error": "execution reverted: OverDailyLimit"}
+        if self.mint == "error_after":
+            self.mint_wait.append(dict(r))
+            return {"error": "timed out"}
+        tx = "0x" + coin.keccak(b"mint" + nonce).hex()
+        self.mint_sent[nonce] = (body, tx)
+        if self.mint == "slow":
+            self.mint_wait.append(dict(r))
+            return {"hash": tx}
+        self._land(r)
+        if self.mint == "timeout_after":
+            raise coin.Trouble("não respondeu")
+        return {"hash": tx}
+
+    def pay(self, who, amount=None, text="", to=SABIA, memo_by=None, memo_to=None, memo_at=None, bury=5):
         """Um pagamento do dimdim: recado e transferência, na mesma transação."""
         with self.lock:
             self.head += 1
             tx, block = "0x" + f"{next(self.count):064x}", self.head
             pad = lambda a: "0x" + a[2:].rjust(64, "0")  # noqa: E731
+            amount = RULES["price"] if amount is None else amount
             raw = text.encode()
             memo = {"address": memo_at or coin.setting("memos"), "logIndex": "0x2",
                     "topics": [coin.MEMO, pad(memo_by or who), pad(memo_to or to)],
@@ -110,6 +223,7 @@ class World:
             self.receipts[tx] = {"logs": ([memo] if text else []) + [move]}
             self.logs.append(move)
             self.coins[to] = self.coins.get(to, 0) + coin.units(amount)
+            self.moves.append((block, to, coin.units(amount)))
             self.head += bury
         coin._looked = float("-inf")
         return f"{tx[2:]}-0"
@@ -122,21 +236,24 @@ class World:
                 if self.dimdim_down:
                     raise coin.Trouble("não respondeu")
                 if url.endswith("/config"):
-                    return {"chainId": coin.setting("chain"), **self.about}
+                    return {"chainId": coin.setting("chain"), "selfMinter": MINTER, **self.about}
                 return json.loads(json.dumps(self.members))
             if url.endswith("/relay/transfer"):
                 return self._relay(body)
+            if url.endswith("/relay/mint"):
+                return self._mint(body)
             self.looks += 1
             if self.down:
                 raise coin.Trouble("não respondeu")
-            result = self._rpc(body["method"], body["params"])
+            result = self._rpc(body["method"], body["params"], self.head - self.lag.get(url, 0))
             if body["method"] == "eth_getLogs" and url in self.quirk:
                 result = self.quirk[url](result)
             return {"result": result}
 
-    def _rpc(self, method, params):
+    def _rpc(self, method, params, top=None):
+        top = self.head if top is None else top
         if method == "eth_blockNumber":
-            return hex(self.head)
+            return hex(top)
         if method == "eth_getTransactionReceipt":
             return self.receipts.get(params[0])
         if method == "eth_getLogs":
@@ -145,17 +262,33 @@ class World:
             a, b = int(f["fromBlock"], 16), min(int(f["toBlock"], 16), self.head - self.hidden)
             return [e for e in self.logs if a <= int(e["blockNumber"], 16) <= b
                     and e["topics"][2] == f["topics"][2]]
+        if method == "eth_getBlockByNumber":
+            return {"number": hex(self.at(params[0], top)), "timestamp": hex(int(self.clock()))}
         data = bytes.fromhex(params[0]["data"][2:])
         word = lambda n: "0x" + n.to_bytes(32, "big").hex()  # noqa: E731
-        name = data[:4]
-        if name == coin.keccak(b"DOMAIN_SEPARATOR()")[:4]:
+        name, block = data[:4], self.at(params[1] if len(params) > 1 else None, top)
+        is_ = lambda f: name == coin.keccak(f)[:4]  # noqa: E731
+        who = "0x" + data[16:36].hex()
+        if params[0]["to"].lower() == MINTER:      # o contrato que cria moedas
+            if is_(b"DOMAIN_SEPARATOR()"):
+                return "0x" + coin.mint_domain(MINTER, RULES["chain"]).hex()
+            if is_(b"token()"):
+                return "0x" + coin._word(RULES["token"]).hex()
+            if is_(b"limitOf(address)"):
+                return word(0 if self.mint == "off" else self.mint_limit)
+            if is_(b"leftToday(address)"):
+                return word(self._left(who))
+            if is_(b"authorizationState(address,bytes32)"):
+                return word(int(0 < self.used_at.get(data[36:68], 0) <= block))
+            raise AssertionError(name.hex())
+        if is_(b"DOMAIN_SEPARATOR()"):
             return "0x" + (b"\1" * 32 if self.wrong_token else coin.domain()).hex()
-        if name == coin.keccak(b"MAX_LENGTH()")[:4]:
+        if is_(b"MAX_LENGTH()"):
             return word(140)
-        if name == coin.keccak(b"balanceOf(address)")[:4]:
-            return word(self.coins.get("0x" + data[16:36].hex(), 0))
-        if name == coin.keccak(b"authorizationState(address,bytes32)")[:4]:
-            return word(int(data[36:68] in self.used))
+        if is_(b"balanceOf(address)"):
+            return word(self.balance(who, block))
+        if is_(b"authorizationState(address,bytes32)"):
+            return word(int(0 < self.used_at.get(data[36:68], 0) <= block))
         raise AssertionError(method)
 
     def _relay(self, r):
@@ -177,11 +310,17 @@ class World:
             return {"error": "invalid signature"}
         if nonce in self.used or not 0 < int(r["validBefore"]) - time.time() <= 3600:
             return {"error": "authorization is used or expired"}
-        self.used.add(nonce)
         value, a, b = int(r["value"]), r["from"].lower(), r["to"].lower()
+        if self.relay == "slow":      # aceito agora, na rede só no próximo bloco (land)
+            self.used.add(nonce)
+            self.transfer_wait.append((nonce, a, b, value))
+            return {"hash": "0x" + nonce.hex()}
         assert self.coins[a] >= value, "a moeda não deixa ficar negativo"
+        self.used.add(nonce)
+        self.used_at[nonce] = self.head
         self.coins[a] -= value
         self.coins[b] = self.coins.get(b, 0) + value
+        self.moves += [(self.head, a, -value), (self.head, b, value)]
         self.relayed.append((b, value))
         if self.relay == "timeout_after":
             raise coin.Trouble("não respondeu")
@@ -369,6 +508,7 @@ def serve(port: int) -> None:
         while True:
             time.sleep(2)
             world.head += 1
+            world.land()
     threading.Thread(target=mine, daemon=True).start()
     access.ROUTES.update({p: {"keeper", "bot", "anyone"} for p in ("/__fake", "/__dimdim/pay")})
 
@@ -384,16 +524,20 @@ def serve(port: int) -> None:
     @main.app.get("/__fake")
     def look():
         return {"people": world.members[1:], "coins": {a: v / COIN for a, v in world.coins.items()}, "out": OUT,
-                "net": NET, "relay": world.relay, "down": world.down, "dimdim_down": world.dimdim_down,
+                "net": NET, "relay": world.relay, "mint": world.mint,
+                "minted": sum(v for _, v, _ in world.minted) / COIN, "down": world.down, "dimdim_down": world.dimdim_down,
                 "mode": Config.HIDRO["mode"], "admin": ADMIN}
 
     @main.app.post("/__fake")
     def twist(net: str = Form(""), how: str = Form("ok"), relay: str = Form(""), mode: str = Form(""),
-              down: str = Form(""), dimdim_down: str = Form(""), delay: str = Form("", alias="slow")):
+              mint: str = Form(""), down: str = Form(""), dimdim_down: str = Form(""), delay: str = Form("", alias="slow")):
         if net:
             NET[net] = how
         if relay:
             world.relay = relay
+        if mint:
+            world.mint = mint
+            coin._checked = 0.0
         if mode:
             Config.HIDRO["mode"] = mode
         if down:

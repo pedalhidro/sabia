@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 import urllib.error
 import urllib.parse
@@ -20,6 +21,8 @@ from datetime import datetime
 from typing import Callable, List, Optional, Tuple
 
 from config import Config
+
+log = logging.getLogger("sabia.instagram")
 
 IG_HOST = "https://graph.instagram.com/v21.0"   # Instagram-Login tokens (IG...)
 FB_HOST = "https://graph.facebook.com/v21.0"    # Facebook-Login tokens (EAA...)
@@ -214,6 +217,7 @@ def publish(
     collaborators: Optional[List[str]] = None,  # usernames invited to collab
     before: Callable[[str], None] = nothing,    # chamado logo antes do passo sem volta
     made: Optional[dict] = None,                # fotos que uma tentativa anterior já preparou: servem de novo
+    owner: Optional[dict] = None,               # o pedido desta tentativa: {"order", "channel", "mark", "known"}
 ) -> dict:
     """Publish a post. Returns {"id", "permalink", "dry_run"} e, se o Instagram publicou deixando
     alguma coisa pra trás, "dropped" (o config_issue dele)."""
@@ -263,7 +267,7 @@ def publish(
     # Containers are processed asynchronously — publishing too early returns
     # 9007 "Media ID is not available". Wait until the container is FINISHED.
     _wait_ready(creation_id, token)
-    return _go_live(user, token, creation_id, before, "FEED", caption)
+    return _go_live(user, token, creation_id, before, "FEED", caption, owner)
 
 
 RECENT = 50        # quantos posts da conta olhar, à procura do nosso
@@ -276,11 +280,18 @@ def _mark(caption: Optional[str]) -> str:
 
 
 def _go_live(user: str, token: str, creation_id: str, before: Callable[[str], None],
-             kind: str, caption: str) -> dict:
+             kind: str, caption: str, owner: Optional[dict] = None) -> dict:
     """O passo sem volta: põe o container no ar. Sem resposta clara, procura o post na conta antes
-    de dizer que não sabe."""
+    de dizer que não sabe.
+
+    owner = a tentativa de um pedido pago. Um post tem um dono só: o que já é de outro pedido, de outra
+    publicação deste, ou de quem publicou sem pedido nunca conta como "o nosso", mesmo com a mesma
+    legenda. Sem owner (modo livre, quem cuida, o robô) nada disso é olhado."""
     ref = f"{creation_id} {int(time.time())} {kind} {_mark(caption)}"
     before(ref)
+    if owner:
+        import orders                     # aqui dentro: orders.py importa este arquivo
+        free = orders.free(owner, owner.get("known") or frozenset())
     try:
         said = _post(f"{user}/media_publish", {"creation_id": creation_id, "access_token": token}, final=True)
         media_id = said.get("id")
@@ -290,24 +301,31 @@ def _go_live(user: str, token: str, creation_id: str, before: Callable[[str], No
         live, post = False, {}
         for wait in (3, 6, 10):
             time.sleep(wait)
-            now, post = went_out(ref)
+            now, post = went_out(ref, free) if owner else went_out(ref)
+            if owner and post.get("id") and not orders.take(post["id"], owner):
+                now, post = None, {}      # outro pedido ficou com ele neste instante: não é o nosso
             live = live or now is True
             if post:
                 break                     # senão espera mais um pouco: saiu, mas ainda não aparece na conta
         if not live:
             raise
         return {"id": post.get("id", ""), "permalink": post.get("permalink", ""), "dry_run": False}
+    if owner and not orders.take(media_id, owner):
+        log.error("o Instagram disse que publicou um post que já estava anotado como de outro pedido")
     return {"id": media_id, "permalink": _get_permalink(user, token, media_id), "dry_run": False,
             "dropped": said.get("config_issue") or ""}
 
 
-def went_out(ref: str) -> Tuple[Optional[bool], dict]:
+def went_out(ref: str, free: Optional[Callable[[dict], bool]] = None) -> Tuple[Optional[bool], dict]:
     """O que _go_live tentou publicar saiu? (True, post) / (False, {}) / (None, {}) = não dá pra saber.
     ref é o que ele anotou: container, hora, tipo e marca da legenda. O post é {id, permalink}, e falta
     se não der pra ter certeza de qual é.
 
     O estado do container não basta pra dizer NÃO: IN_PROGRESS é "ainda publicando", e a Meta já deixou
-    FINISHED (que vence em EXPIRED) com o post no ar. Só depois de 5 minutos sem nada parecido na conta."""
+    FINISHED (que vence em EXPIRED) com o post no ar. Só depois de 5 minutos sem nada parecido na conta.
+
+    free(post) diz se um post da conta ainda pode ser o nosso: o que já tem dono sai da conta antes de
+    qualquer comparação, senão ficaria pra sempre como "pode ser este"."""
     token = Config.IG_ACCESS_TOKEN
     creation_id, since, kind, mark = (ref.split(" ") + ["0", "", ""])[:4]
     if Config.DRY_RUN or not creation_id or not token:
@@ -326,6 +344,8 @@ def went_out(ref: str) -> Tuple[Optional[bool], dict]:
         return sure, {}
     new = [m for m in recent if _epoch(m.get("timestamp")) >= int(since) - 60
            and (m.get("media_product_type", kind) == "REELS") == (kind == "REELS")]
+    if free is not None:
+        new = [m for m in new if free(m)]
     ours = [m for m in new if _mark(m.get("caption")) == mark != _mark("")]   # sem legenda, nada diz qual é o nosso
     if ours:
         return True, ours[0] if len(ours) == 1 else {}
@@ -346,7 +366,8 @@ def _epoch(timestamp) -> float:
         return 0.0
 
 
-def publish_reel(video_url: str, caption: str, before: Callable[[str], None] = nothing) -> dict:
+def publish_reel(video_url: str, caption: str, before: Callable[[str], None] = nothing,
+                 owner: Optional[dict] = None) -> dict:
     """Publish a Reel: container media_type=REELS → wait → publish.
 
     A legenda é o MESMO campo caption dos posts (hashtags, @menções — tudo
@@ -375,7 +396,7 @@ def publish_reel(video_url: str, caption: str, before: Callable[[str], None] = n
         "access_token": token,
     })["id"]
     _wait_ready(creation_id, token, attempts=60, delay=3.0)
-    return _go_live(user, token, creation_id, before, "REELS", caption)
+    return _go_live(user, token, creation_id, before, "REELS", caption, owner)
 
 
 def _wait_ready(container_id: str, token: str, attempts: int = 20, delay: float = 2.0) -> None:

@@ -6,16 +6,19 @@
 #   scripts/cobranca.sh preparar    cria o que falta, liga no serviço e confere
 #   scripts/cobranca.sh conferir    só confere
 #   scripts/cobranca.sh rede ARQUIVO DIMDIM
-#                                   os hidroreais mudaram de rede: copia pra app/hidroreais.json o
-#                                   que está no deployments/100.json deles e o endereço do servidor
-#                                   novo do dimdim. Só escreve no arquivo; confira e publique
+#                                   os hidroreais mudaram de rede, ou ganharam o contrato que cria
+#                                   moedas: copia pra app/hidroreais.json o que está no arquivo da
+#                                   rede deles (ARQUIVO) e o endereço do servidor do dimdim (DIMDIM).
+#                                   Só escreve no arquivo: publique o sabiá, e só então confira. Ex.:
+#     scripts/cobranca.sh rede ../hidroreais/deployments/10200.json https://dimdim-api.pedalhidrografi.co
 #
 # Precisa desta versão do sabiá já no ar, e do gcloud logado como dono do projeto. Cria:
 #   - uma conta de serviço só do sabiá. A de hoje é a padrão do projeto, dividida com outros
 #     serviços: todos eles leriam a chave da carteira;
 #   - um bucket PRIVADO pros pedidos (o das imagens é público);
 #   - a carteira do sabiá e as senhas, de quem cuida e do robô, direto no Secret Manager. Nada
-#     disso aparece na tela. A carteira nunca é trocada: a chave é o dinheiro que está nela.
+#     disso aparece na tela. Este script nunca troca a carteira: a chave é o dinheiro que está
+#     nela. Se a chave vazar, o caminho está em app/README.md, "Se a chave do sabiá vazar".
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -151,7 +154,7 @@ preparar() {
 }
 
 conferir() {
-  local url auth who said got
+  local url auth who said got running
   url="$(g run services describe "$SERVICE" --region="$REGION" --format='value(status.url)')"
   # a senha vai pela entrada do curl, não pela linha de comando (que qualquer processo lê)
   auth="$(printf 'x:%s' "$(g secrets versions access latest --secret="$ADMIN")" | base64 | tr -d '\n')"
@@ -160,6 +163,8 @@ conferir() {
   [ -n "$got" ] || { echo "✗ o sabiá não abriu os pagamentos: $(json 'd.get("error")' <<<"$said")"; return 1; }
   account="$got"
   echo "✓ conta do sabiá: $account, com $(json 'd["balance"]' <<<"$said") hidroreais"
+  # por que contrato o sabiá NO AR cria moedas ("" = nenhum; "?" = a versão no ar é de antes disso)
+  running="$(json 'd.get("minter", "?") or ""' <<<"$said")"
 
   # a moeda, os recados e o dimdim configurados são mesmo os que estão na rede?
   said="$(json 'd.get("closed", "a versão no ar ainda não confere a moeda: publique esta")' <<<"$said")"
@@ -180,10 +185,66 @@ conferir() {
     *) echo "✗ não renovou o token do Instagram: $said" ;;
   esac
 
+  minting "$account" "$running"
+
   echo "· a Agenda eu não vejo daqui: ela precisa estar compartilhada com $SA"
 
   said="$(curl -sS "$url/api/config")"
   echo "· modo no ar: $(json 'd["access"]["mode"]' <<<"$said") $(json 'd["access"]["closed"]' <<<"$said")"
+}
+
+# O sabiá consegue criar as moedas que faltam pros presentes? Lê o contrato do arquivo ("minter") na
+# rede, o que o dimdim diz que usa ("selfMinter") e o que o sabiá NO AR diz que usa: faltando um,
+# sendo diferentes, ou com limite 0 no banco, os presentes dependem do saldo da conta. O arquivo
+# sozinho não prova nada: depois do "rede", ele só vale quando for publicado.
+minting() {
+  python3 - "$1" "$API" "$2" <<'PY' || echo "✗ o sabiá não pode criar moedas nesta rede: os presentes dependem do saldo"
+import json, sys, urllib.request
+conf = json.load(open("app/hidroreais.json"))
+account, api, running, minter = sys.argv[1], sys.argv[2], sys.argv[3], conf.get("minter") or ""
+NO = "✗ o sabiá não pode criar moedas nesta rede: os presentes dependem do saldo"
+
+
+def ask(url, body=None):
+    req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", "User-Agent": "sabia-cobranca/1.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.load(resp)
+
+
+def read(selector):   # limitOf(address) e leftToday(address) do contrato
+    data = selector + account[2:].lower().rjust(64, "0")
+    for node in conf["rpc"]:
+        try:
+            return int(ask(node, {"jsonrpc": "2.0", "id": 1, "method": "eth_call",
+                                  "params": [{"to": minter, "data": data}, "latest"]})["result"], 16)
+        except Exception:
+            continue
+    no("a rede da moeda não respondeu")
+
+
+def no(why):
+    print(NO + "\n  · " + why)
+    sys.exit(0)
+
+
+if not minter:
+    no('"minter" está vazio em app/hidroreais.json'
+       + (" (o sabiá no ar ainda cria por %s, até esta versão ser publicada)" % running if running.startswith("0x") else ""))
+if running.lower() != minter.lower():
+    no("o sabiá que está no ar ainda não cria moedas por esse contrato (no ar: %s): publique esta versão e confira de novo"
+       % ({"": "nenhum", "?": "uma versão de antes disso"}.get(running, running)))
+try:
+    theirs = ask(api + "/config").get("selfMinter") or ""
+except Exception:
+    no("o dimdim não respondeu")
+if theirs.lower() != minter.lower():
+    no("o dimdim não entrega pedidos de criar moedas por esse contrato (selfMinter: %s)" % (theirs or "nenhum"))
+limit, left = read("0x546a2ca4"), read("0xac26de0c")
+if not limit:
+    no("o banco ainda não deu limite à conta do sabiá (dimdim, #/bank → Ajustes: 400 por dia)")
+print("✓ o sabiá pode criar até %s hidroreais hoje" % (left // 10 ** 18))
+PY
 }
 
 # Troca valor por valor, sem mexer no resto do arquivo.
@@ -195,10 +256,18 @@ nodes = {100: ["https://rpc.gnosischain.com", "https://gnosis-rpc.publicnode.com
          10200: ["https://rpc.chiadochain.net", "https://gnosis-chiado-rpc.publicnode.com"]}
 if not sys.argv[2].startswith("https://"):
     sys.exit("ERRO: o endereço do dimdim começa com https://")
-if "memos" not in new:
-    sys.exit("ERRO: essa rede não tem o contrato de recados (memos): sem ele o sabiá não sabe de quem é o pagamento")
 text = open(path, encoding="utf-8").read()
+if "memos" not in new:
+    # O arquivo dos hidroreais pode ainda não trazer o contrato de recados. Na mesma rede e com a mesma
+    # moeda, o que o sabiá já usa continua valendo; em outra rede, sem ele não dá pra cobrar.
+    old = json.loads(text)
+    if new["chainId"] != old["chain"] or new["token"]["address"].lower() != old["token"].lower():
+        sys.exit("ERRO: essa rede não tem o contrato de recados (memos): sem ele o sabiá não sabe de quem é o pagamento")
+    new["memos"] = old["memos"]
+    print("· o arquivo não traz o contrato de recados (memos): a rede e a moeda são as mesmas, fica o que já estava")
+# "minter" = o contrato que cria moedas nessa rede (selfMinter); sem ele fica "", e os presentes dependem do saldo
 for name, value in {"chain": new["chainId"], "token": new["token"]["address"], "memos": new["memos"],
+                    "minter": new.get("selfMinter") or "",
                     "start_block": new["startBlock"], "rpc": nodes[new["chainId"]], "api": sys.argv[2].rstrip("/")}.items():
     text, n = re.subn(rf'^(  "{name}": ).*?(,?)$', lambda m: m[1] + json.dumps(value) + m[2], text, flags=re.M)
     assert n == 1, name
@@ -206,6 +275,7 @@ json.loads(text)
 open(path, "w", encoding="utf-8").write(text)
 PY
   git --no-pager diff -- app/hidroreais.json
+  echo "· só o arquivo mudou: publique o sabiá, e depois rode \"$0 conferir\""
 }
 
 if [ "$CMD" = rede ]; then rede "$2" "$3"; exit; fi
@@ -222,8 +292,17 @@ Falta, à mão, nesta ordem:
  3. dimdim: cadastre a conta do sabiá, se o ✗ acima diz que ela não está lá.
       curl -X POST $API/admin/members -H 'content-type: application/json' -d '{"address":"$account"}' \\
         -H "Authorization: Bearer \$(gcloud secrets versions access latest --secret=$DIMDIM_ADMIN --project=$PROJECT)"
- 4. Guarde a senha de quem cuida num gerenciador de senhas:
+ 4. Presentes: cada anúncio dá até 100 hidroreais e paga 20, então o sabiá cria o que falta.
+    Se o ✗ acima diz que ele não pode criar moedas, nesta ordem (app/README.md, "Ligar a cobrança"):
+    - O contrato que cria moedas publicado na rede e no servidor do dimdim (hidroreais,
+      docs/MAINNET.md, 1.7). Só depois disso o dimdim mostra "Emissão própria" em #/bank → Ajustes.
+    - Lá, o banco dá à conta $account o limite de 400 por dia.
+    - No servidor do dimdim, RELAY_LIMITS={"$account": 100}: os 20 envios por dia de uma conta
+      comum são os presentes de só 4 anúncios, e cada criação de moedas também conta como um envio.
+    - Aqui: scripts/cobranca.sh rede <o deployments/<rede>.json do hidroreais> $API
+      e publique o sabiá: o "conferir" só dá o ✓ quando o que está no ar usa o contrato.
+ 5. Guarde a senha de quem cuida num gerenciador de senhas:
       gcloud secrets versions access latest --secret=$ADMIN --project=$PROJECT
- 5. Confira (scripts/cobranca.sh conferir) e só então troque o "mode" de app/hidroreais.json pra "pago".
+ 6. Confira (scripts/cobranca.sh conferir) e só então troque o "mode" de app/hidroreais.json pra "pago".
 E
 }

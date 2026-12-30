@@ -91,6 +91,10 @@ html:has(.folha[open]) { overflow:hidden; scrollbar-gutter:stable; }
 
 .pd-nome { margin:0 0 4px; }
 .pd-nome small { white-space:nowrap; }
+/* quanto tempo falta pra publicar (embaixo do nome) e pra presentear (em cima da busca) */
+.folha .pd-prazo { margin:0 0 8px; font-size:13px; color:#595959; }
+.folha .pd-prazo:empty { display:none; }
+.folha .pd-prazo.fim { padding:8px 12px; border-radius:8px; background:#f1f1f1; color:#262626; }
 .pd-guarda { margin-top:14px; border-top:1px solid #ececec; }
 .pd-passos { display:flex; gap:6px; margin:0 0 12px; padding:0; list-style:none; font-size:13px; }
 .pd-passos li { flex:1; min-width:0; border-bottom:3px solid #d5d5d5; color:#595959; }

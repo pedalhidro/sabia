@@ -118,7 +118,7 @@ def enter(request: Request) -> str:
         raise Refused("Isto não é pra você.", 403)
     if closed():
         raise Refused(closed(), 403)
-    raise Refused(f"Publicar no sabiá custa {coin.text(coin.units(coin.setting('price')))} hidroreais, "
+    raise Refused(f"Publicar no sabiá custa {coin.text(coin.units(coin.setting('price')))} hidroreais por 24 horas, "
                   f"pagos no dimdim. Comece em {Config.PUBLIC_URL}", 402, unpaid=True)
 
 
@@ -145,5 +145,6 @@ def public() -> dict:
         out.update(price=coin.text(coin.units(coin.setting("price"))),
                    gift_each=coin.text(coin.units(coin.setting("gift_each"))),
                    gift_people=coin.setting("gift_people"), app=coin.setting("app"),
-                   test_coins=coin.setting("chain") != 100)
+                   test_coins=coin.setting("chain") != 100, hours=24, gift_days=7,
+                   gift_total=coin.text(coin.units(coin.setting("gift_each")) * coin.setting("gift_people")))
     return out

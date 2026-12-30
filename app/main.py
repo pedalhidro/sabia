@@ -20,7 +20,7 @@ import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, List
+from typing import Callable, List, Optional
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -184,7 +184,8 @@ def order_view(request: Request) -> JSONResponse:
 def order_settle(request: Request, channel: str = Form(...), went_out: str = Form("")) -> JSONResponse:
     """Resolve uma rede em "não sei se saiu" (went_out: true, false, ou vazio pro Instagram)."""
     secret = access.order(request)
-    orders.settle(orders.paid(secret), channel, {"true": True, "false": False}.get(went_out))
+    known = ttl_store.media_ids(ttl_store.load_dataset()) if channel in ("instagram", "reel") else frozenset()
+    orders.settle(orders.paid(secret), channel, {"true": True, "false": False}.get(went_out), known)
     return _order_json(secret)
 
 
@@ -224,7 +225,9 @@ def order_list(request: Request, q: str = "") -> JSONResponse:
         closed = ""
     except coin.Closed as exc:         # quem cuida vê a lista mesmo assim: pode precisar devolver
         closed = str(exc)
+    # minter = por onde ESTE servidor cria moedas: o arquivo de quem confere pode já ser outro (scripts/cobranca.sh)
     return JSONResponse({"account": coin.account(), "balance": coin.text(coin.balance()), "closed": closed,
+                         "minter": coin.minter() and coin.checksum(coin.minter()), "mintable": coin.mintable(),
                          "payments": orders.listing(q)}, headers={"Cache-Control": "no-store"})
 
 
@@ -497,6 +500,15 @@ def _ticket(request: Request, channel: str, posted: bool) -> orders.Ticket:
     return orders.Ticket(orders.paid(access.order(request)), channel)
 
 
+def _owner(ticket: orders.Ticket) -> Optional[dict]:
+    """De quem é o post do Instagram que esta tentativa publicar: do pedido dela. known = o que o
+    dataset já sabe que saiu por aqui, lido uma vez."""
+    if not ticket.pid or ticket.channel not in ("instagram", "reel"):
+        return None
+    return {"order": ticket.pid, "channel": ticket.channel, "mark": ticket.mark,
+            "known": ttl_store.media_ids(ttl_store.load_dataset())}
+
+
 def _go(ticket: orders.Ticket, send: Callable[[Callable[..., None]], dict]) -> dict:
     """Publica e anota no pedido o que aconteceu. send recebe o aviso a dar logo antes do passo que
     não tem volta."""
@@ -618,7 +630,8 @@ def api_publish(
         if channel == "universal" or not posted:
             raise Refused("Com pedido pago dá pra publicar; rascunho e matriz ficam no seu aparelho.", 403)
         to, subreddit, derived_from = "", "", ""   # destino é sempre o do coletivo
-        orders.paid(access.order(request))   # antes de ler os arquivos: eles ocupam a memória de todo mundo
+        # antes de ler os arquivos: eles ocupam a memória de todo mundo
+        orders.usable(orders.paid(access.order(request)))
     if channel == "universal":
         return _record_universal(request, images, blocks, title, alts)
     if channel != "instagram":
@@ -666,6 +679,7 @@ def api_publish(
         if tags or collab:
             attempts.append(([], []))
         made: dict = {}
+        owner = _owner(ticket)
         for n, (try_tags, try_collab) in enumerate(attempts):
             try:
                 pub = publish(
@@ -673,7 +687,7 @@ def api_publish(
                     location_id=location_id or None,
                     user_tags=try_tags or None,
                     collaborators=try_collab or None,
-                    before=before, made=made,
+                    before=before, made=made, owner=owner,
                 )
             except Unsure:
                 raise
@@ -886,7 +900,7 @@ def _publish_channel(request: Request, channel: str, images: List[UploadFile],
                                 image_urls=image_urls, blobs=blobs,
                                 alts=alts, to=to, subreddit=subreddit,
                                 event_start=event_start, event_end=event_end,
-                                location=event_location, before=before)
+                                location=event_location, before=before, owner=_owner(ticket))
 
     pub = _go(ticket, send)
     lost = _lost(pub)

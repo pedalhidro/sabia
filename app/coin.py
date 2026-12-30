@@ -8,6 +8,11 @@ moeda recusa a repetição, e por isso repetir um envio é sempre seguro.
 
 O recado de um pagamento vem do contrato Memos do dimdim, que anota QUEM chamou: ninguém
 consegue escrever um recado em nome de outra conta.
+
+Quando a conta não tem o bastante pro que deve, o sabiá CRIA o que falta (_top_up): assina um
+pedido ao contrato SelfMinter ("minter" em hidroreais.json), que o dimdim entrega (POST
+/relay/mint). O banco da moeda é quem diz quanto a conta pode criar por dia. Sem "minter", os
+envios dependem só do saldo.
 """
 from __future__ import annotations
 
@@ -15,12 +20,13 @@ import functools
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 import urllib.error
 import urllib.request
 from decimal import Decimal, InvalidOperation
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import state
 from config import Config
@@ -36,6 +42,11 @@ ALONE = 50_000          # …e 3 dias, enquanto só um nó responde: ele pode fi
 MIN_VALUE = COIN        # menos de 1 hidroreal é poeira e nem entra na lista
 SAVE_EVERY = 10_000     # blocos (umas 14 h) sem pagamento novo antes de gravar até onde já olhou
 LATE = 20               # blocos (100 s) atrás dos outros: daí pra trás um nó não conta
+MINT_NAME = "SelfMinter"
+MINT_LIFE = 600         # segundos que vale um pedido de criar moedas
+MINT_GRACE = 60         # …e mais estes, pelo relógio da rede, antes de dar o pedido por vencido
+MINT_WAIT = 20          # segundos esperando as moedas criadas aparecerem na conta
+MINT_STEP = 2           # …olhando a cada tantos
 
 
 class Trouble(Exception):
@@ -62,6 +73,12 @@ def _topic(signature: str) -> str:
 # ── configuração ─────────────────────────────────────────────────────────────────────────────
 def setting(name: str):
     return Config.HIDRO.get(name)
+
+
+def minter() -> str:
+    """O contrato por onde o sabiá cria as moedas que faltam. "" = não cria: vale o saldo."""
+    got = setting("minter")
+    return "" if got is None else str(got)
 
 
 def units(amount) -> int:
@@ -92,6 +109,8 @@ def problem() -> str:
     for name in ("token", "memos"):
         if not re.fullmatch(r"0x[0-9a-fA-F]{40}", str(setting(name))):
             return f"{name} não é um endereço em hidroreais.json"
+    if minter() and not re.fullmatch(r"0x[0-9a-fA-F]{40}", minter()):
+        return "minter não é um endereço em hidroreais.json"
     for name in ("chain", "start_block", "gift_people"):
         if type(setting(name)) is not int or setting(name) < 0:
             return f"{name} não é um número em hidroreais.json"
@@ -237,11 +256,25 @@ def _call(to: str, function: str, *args) -> bytes:
     return bytes.fromhex(rpc("eth_call", {"to": to, "data": "0x" + data.hex()}, "latest").removeprefix("0x"))
 
 
+def _read(node: str, tag: str, to: str, function: str, *args) -> int:
+    """A mesma pergunta, mas a UM nó e num bloco certo: várias respostas assim formam um retrato só."""
+    data = keccak(function.encode())[:4] + b"".join(_word(a) for a in args)
+    return int(_ask([node], "eth_call", {"to": to, "data": "0x" + data.hex()}, tag).removeprefix("0x") or "0", 16)
+
+
+DOMAIN = b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+
+
 def domain() -> bytes:
     """O separador de domínio (EIP-712) que a moeda certa, na rede certa, tem que ter."""
-    kind = b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
-    return keccak(keccak(kind) + keccak(NAME.encode()) + keccak(VERSION.encode())
+    return keccak(keccak(DOMAIN) + keccak(NAME.encode()) + keccak(VERSION.encode())
                   + _word(setting("chain")) + _word(setting("token")))
+
+
+def mint_domain(where: str = "", chain: Optional[int] = None) -> bytes:
+    """O separador de domínio do contrato que cria moedas (SelfMinter, versão 1)."""
+    return keccak(keccak(DOMAIN) + keccak(MINT_NAME.encode()) + keccak(b"1")
+                  + _word(setting("chain") if chain is None else chain) + _word(where or minter()))
 
 
 _checked = 0.0
@@ -274,9 +307,32 @@ def check() -> None:
         _people = (0.0, [])                # a lista de agora: podem ter acabado de cadastrar
         if not member(account()):
             raise Closed("Publicar está fechado: a conta do sabiá ainda não está no dimdim.")
+        if minter():
+            _check_minter(about)
     except Trouble as exc:
         raise Closed(f"Não dá pra receber pagamentos agora. {exc}") from exc
     _checked = time.monotonic()
+
+
+def _check_minter(about: dict) -> None:
+    """Os presentes custam mais que o pagamento: sem poder criar a diferença, receber seria ficar
+    devendo. O dimdim tem que entregar pelo mesmo contrato, que tem que ser desta moeda e desta rede,
+    e o banco tem que ter dado um limite à conta do sabiá."""
+    if str(about.get("selfMinter") or "").lower() != minter().lower():
+        raise Closed("Publicar está fechado: o dimdim configurado não cria moedas pelo contrato de hidroreais.json (minter).")
+    if _call(minter(), "token()")[-20:] != _word(setting("token"))[-20:]:
+        raise Closed("Publicar está fechado: o contrato que cria moedas (minter) não é o desta moeda.")
+    if _call(minter(), "DOMAIN_SEPARATOR()") != mint_domain():
+        raise Closed("Publicar está fechado: o contrato que cria moedas (minter) não confere com o da rede.")
+    if not int.from_bytes(_call(minter(), "limitOf(address)", account()), "big"):
+        raise Closed("Publicar está fechado: o banco ainda não deu à conta do sabiá um limite pra criar as moedas dos presentes.")
+
+
+def mintable() -> Optional[str]:
+    """Quanto o sabiá ainda pode criar hoje, como texto. None = não há por onde criar."""
+    if not minter():
+        return None
+    return text(int.from_bytes(_call(minter(), "leftToday(address)", account()), "big"))
 
 
 # ── pessoas ──────────────────────────────────────────────────────────────────────────────────
@@ -429,31 +485,181 @@ def balance() -> int:
     return int.from_bytes(_call(setting("token"), "balanceOf(address)", account()), "big")
 
 
+def _seal(digest: bytes) -> str:
+    """A assinatura da conta do sabiá: 65 bytes, r ‖ s ‖ v (27 ou 28)."""
+    seal = _wallet(Config.SABIA_WALLET_KEY)[0].sign_recoverable(digest, hasher=None)
+    return "0x" + (seal[:64] + bytes([27 + seal[64]])).hex()
+
+
 def signed(to: str, value: int, nonce: bytes, until: int) -> dict:
     """A autorização de transferência (EIP-3009) assinada pela conta do sabiá."""
     kind = (b"TransferWithAuthorization(address from,address to,uint256 value,"
             b"uint256 validAfter,uint256 validBefore,bytes32 nonce)")
     words = keccak(kind) + _word(account()) + _word(to) + _word(value) + _word(0) + _word(until) + nonce
-    seal = _wallet(Config.SABIA_WALLET_KEY)[0].sign_recoverable(
-        keccak(b"\x19\x01" + domain() + keccak(words)), hasher=None)
     return {"from": account(), "to": checksum(to), "value": str(value), "validAfter": "0",
             "validBefore": str(until), "nonce": "0x" + nonce.hex(),
-            "signature": "0x" + (seal[:64] + bytes([27 + seal[64]])).hex()}
+            "signature": _seal(keccak(b"\x19\x01" + domain() + keccak(words)))}
 
 
-def send(to: str, value: int, nonce: bytes) -> str:
-    """Manda moedas da conta do sabiá, pelo dimdim. Devolve a transação; não espera ela entrar."""
-    if balance() < value:
-        raise Trouble("A conta do sabiá está sem moedas pra isso agora. Fale com quem cuida dele.", sure=True)
+BROKE = "A conta do sabiá está sem moedas pra isso agora. Fale com quem cuida dele."
+# O que se diz a quem espera as moedas que o sabiá cria. Nada sai sozinho depois: quem manda de novo é a
+# pessoa, quando volta. E quem pediu o dinheiro de volta não lê sobre presente (back).
+TOMORROW = "O sabiá já deu todos os presentes que podia hoje. Este está anotado: volte amanhã e toque em Tentar de novo."
+COMING = "As moedas deste presente estão a caminho. Volte em um minuto."
+NOT_YET = "As moedas deste presente ainda não estão prontas. Volte em um minuto."
+TOMORROW_BACK = "O sabiá não consegue devolver hoje. A devolução está anotada: volte amanhã e tente de novo."
+COMING_BACK = "As moedas da devolução estão a caminho. Volte em um minuto."
+NOT_YET_BACK = "As moedas da devolução ainda não estão prontas. Volte em um minuto."
+_BACK = {TOMORROW: TOMORROW_BACK, COMING: COMING_BACK, NOT_YET: NOT_YET_BACK}
+LATE_DIMDIM = "O dimdim não respondeu a tempo. Espere uns 2 minutos e tente de novo."
+DAY_OVER = "O dimdim já fez todos os envios de hoje pro sabiá. Tente de novo amanhã."
+NOT_NOW = "O dimdim não aceitou o envio agora. Tente mais tarde ou fale com quem cuida do sabiá."
+
+
+def send(to: str, value: int, nonce: bytes, later: Sequence[Tuple[bytes, int]] = (),
+         ahead: Sequence[Tuple[bytes, int]] = (), back: bool = False) -> str:
+    """Manda moedas da conta do sabiá, pelo dimdim. Devolve a transação; não espera ela entrar.
+
+    later e ahead = (número de uso único, valor) dos outros envios do mesmo pedido que ainda não
+    chegaram. later: os que ainda vão ser feitos; se faltar, o que se cria é o que falta pro pedido
+    inteiro, de uma vez. ahead: os que já têm quem os mande (entregues ao dimdim, ou na vez de outro
+    toque) e podem não ter entrado na rede: o saldo ainda mostra moedas que já têm dono. Quem diz
+    quais deles já saíram da conta é a rede, no mesmo bloco em que o saldo é lido (_spare): o que
+    quem chama sabe pode estar velho. back = é uma devolução (muda só o que se diz a quem espera)."""
+    if balance() < value or (minter() and ahead):
+        _top_up(value, later, ahead, back)
     try:
         answer = _json(setting("api") + "/relay/transfer",
                        signed(to, value, nonce, int(time.time()) + 1800), timeout=30)
     except Trouble as exc:
-        raise Trouble("O dimdim não respondeu a tempo. Espere uns 2 minutos e tente de novo.") from exc
+        raise Trouble(LATE_DIMDIM) from exc
     if isinstance(answer, dict) and answer.get("hash"):
         return answer["hash"]
     why = str(answer.get("error") if isinstance(answer, dict) else answer)[:200]
     log.error("o dimdim recusou um envio: %s", why)
     if "daily limit" in why:              # outros "limit" são do nó dele, e passam num instante
-        raise Trouble("O dimdim já fez todos os envios de hoje pro sabiá. Tente de novo amanhã.", sure=True)
-    raise Trouble("O dimdim não aceitou o envio agora. Tente mais tarde ou fale com quem cuida do sabiá.", sure=True)
+        raise Trouble(DAY_OVER, sure=True)
+    raise Trouble(NOT_NOW, sure=True)
+
+
+# ── criar as moedas que faltam ───────────────────────────────────────────────────────────────
+MINT = b"Mint(address account,uint256 amount,uint256 validBefore,bytes32 nonce)"
+_nap = time.sleep      # os testes trocam, pra não esperar de verdade
+
+
+def mint_digest(where: str, who: str, amount: int, until: int, nonce: bytes, chain: Optional[int] = None) -> bytes:
+    """O que a conta assina pra criar moedas pra si mesma (EIP-712, contrato SelfMinter)."""
+    words = keccak(MINT) + _word(who) + _word(amount) + _word(until) + nonce
+    return keccak(b"\x19\x01" + mint_domain(where, chain) + keccak(words))
+
+
+def _mint_key() -> str:
+    """Um pedido de criar moedas por rede e por conta: o que foi assinado pra outra não chega nesta."""
+    return f"mint/{setting('chain')}/{account().lower()[2:]}"
+
+
+def _picture(node: str = "") -> Tuple[str, str, int]:
+    """(nó, bloco, relógio da rede): tudo que _top_up lê vem deste nó, neste bloco. Perguntas soltas
+    podem cair em nós diferentes, em blocos diferentes, e somar o que não se soma."""
+    node = node or _awake()[1][0]
+    block = _ask([node], "eth_getBlockByNumber", "latest", False)
+    return node, block["number"], int(block["timestamp"], 16)
+
+
+def _spare(node: str, tag: str, value: int, later: Sequence[Tuple[bytes, int]] = (),
+           ahead: Sequence[Tuple[bytes, int]] = ()) -> Tuple[int, int]:
+    """(o que a conta tem livre neste bloco, o que ela precisa ter pra este envio e pros later).
+
+    Livre = o saldo menos o que já tem quem mande (ahead) e ainda vai sair. Dos dois grupos só conta
+    o que a rede, NESTE bloco, diz que ainda não saiu: um envio que outro toque fez nesse meio tempo
+    já não está no saldo, e contá-lo de novo como "falta" criaria moedas a mais."""
+    def out(nonce: bytes) -> int:
+        return _read(node, tag, setting("token"), "authorizationState(address,bytes32)", account(), "0x" + nonce.hex())
+
+    have = _read(node, tag, setting("token"), "balanceOf(address)", account())
+    return (have - sum(v for n, v in ahead if not out(n)),
+            value + sum(v for n, v in later if not out(n)))
+
+
+def _mint_answer(rec: dict, back: bool = False) -> str:
+    """Entrega ao dimdim um pedido de criar moedas, tal como foi guardado. Devolve a transação.
+    Nenhuma resposta apaga nem troca o pedido guardado: ele foi assinado, quem o viu pode entregá-lo
+    ao contrato, e só a rede diz quando ele não vale mais."""
+    body = {"account": rec["account"], "amount": rec["amount"], "validBefore": str(rec["validBefore"]),
+            "nonce": rec["nonce"], "signature": rec["signature"]}
+    try:
+        answer = _json(setting("api") + "/relay/mint", body, timeout=30)
+    except Trouble as exc:
+        raise Trouble(LATE_DIMDIM) from exc
+    if isinstance(answer, dict) and answer.get("hash"):
+        return str(answer["hash"])
+    why = str(answer.get("error") if isinstance(answer, dict) else answer)[:200]
+    if "daily limit" in why:
+        raise Trouble(DAY_OVER, sure=True)
+    if "OverDailyLimit" in why:
+        raise Trouble(_BACK[TOMORROW] if back else TOMORROW, sure=True)
+    log.error("o dimdim recusou criar moedas: %s", why)
+    raise Trouble(BROKE if "NotAllowed" in why else NOT_NOW, sure=True)
+
+
+def _top_up(value: int, later: Sequence[Tuple[bytes, int]] = (), ahead: Sequence[Tuple[bytes, int]] = (),
+            back: bool = False) -> None:
+    """Deixa na conta o bastante pra um envio de value, criando o que falta pro pedido (later, ahead:
+    ver send).
+
+    Só existe UM pedido de criar moedas vivo por vez, guardado no estado privado ANTES de sair daqui.
+    Um novo só é assinado quando a rede diz que o anterior já foi usado (três blocos atrás, e então as
+    moedas dele já estão no saldo que se lê) ou venceu (pelo relógio dela, e então nunca vai criar
+    nada). Por isso cinco toques juntos, cinco pedidos ou dois servidores nunca criam mais do que
+    falta: todos entregam o mesmo pedido e esperam. O preço é tempo, não moedas.
+
+    Cada volta é um retrato novo da rede (_picture). Quando o pedido guardado já foi usado e as
+    moedas dele foram pra outro envio, espera aqui mesmo ele ficar três blocos fundo e assina o
+    seguinte: quem dá presentes em dois toques seguidos não fica esperando por moedas que não vêm."""
+    where = minter()
+    if not where:
+        raise Trouble(BROKE, sure=True)
+    say = (lambda text: _BACK[text]) if back else (lambda text: text)
+    me, key = account(), _mint_key()
+    node, posted, waited = "", set(), 0
+    while True:
+        node, tag, clock = _picture(node)
+        have, need = _spare(node, tag, value, later, ahead)
+        if have >= value:
+            return
+        rec = state.read(key)
+        used = lambda at: bool(_read(  # noqa: E731
+            node, at, rec["minter"], "authorizationState(address,bytes32)", rec["account"], rec["nonce"]))
+        # morto = não cria mais nada: usado três blocos atrás (um bloco trocado não o devolve), ou vencido
+        dead = not rec or used(hex(max(int(tag, 16) - CONFIRM, 0))) or clock >= int(rec["validBefore"]) + MINT_GRACE
+        landed = not dead and used(tag)     # entrou há pouco: as moedas dele já estão no saldo lido acima
+        if dead:
+            left = _read(node, tag, where, "leftToday(address)", me)
+            if left < value - have:
+                # sem limite nenhum não é "amanhã": o banco tirou, e só quem cuida resolve
+                allowed = _read(node, tag, where, "limitOf(address)", me)
+                raise Trouble(say(TOMORROW) if allowed else BROKE, sure=True)
+            amount, nonce, until = min(need - have, left), secrets.token_bytes(32), clock + MINT_LIFE
+            new = {"account": me, "minter": checksum(where), "nonce": "0x" + nonce.hex(), "amount": str(amount),
+                   "validBefore": until, "signature": _seal(mint_digest(where, me, amount, until, nonce)),
+                   "at": int(time.time()), "hash": ""}
+            old = (rec or {}).get("nonce")
+            # quem chegou junto e gravou primeiro fica: a assinatura só sai daqui depois de gravada
+            there = state.change(key, lambda d: new if (d or {}).get("nonce") in (old, new["nonce"]) else None)
+            rec = new if (there or {}).get("nonce") == new["nonce"] else None    # None: outro gravou; a próxima volta o lê
+        elif landed or rec["nonce"] in posted:
+            rec = None                      # nada pra entregar: só esperar
+        elif clock >= int(rec["validBefore"]) or rec["minter"].lower() != where.lower():
+            raise Trouble(say(COMING), sure=True)   # no último minuto, ou de um contrato que foi trocado
+        if rec:
+            mine = rec                      # o lambda abaixo roda já, mas rec muda na volta seguinte
+            tx = _mint_answer(mine, back)
+            posted.add(mine["nonce"])
+            if tx != mine.get("hash"):
+                state.change(key, lambda d: {**d, "hash": tx} if (d or {}).get("nonce") == mine["nonce"] else None)
+            continue                        # entregue: olha de novo já, antes de esperar
+        if waited >= MINT_WAIT:
+            # a caminho = há um pedido entregue que ainda pode entrar; senão, falta só a rede andar
+            raise Trouble(say(NOT_YET if landed else COMING), sure=True)
+        _nap(MINT_STEP)
+        waited += MINT_STEP

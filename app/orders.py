@@ -1,5 +1,6 @@
-"""Pedido: quem paga em hidroreais publica o anúncio uma vez em cada rede e, com ele no ar, presenteia
-gente da comunidade com moedas da conta do sabiá.
+"""Pedido: quem paga em hidroreais usa o sabiá por 24 horas (publica em cada rede, apaga, publica de
+novo) e, com o anúncio no ar, tem uma semana pra presentear gente da comunidade com moedas da conta
+do sabiá.
 
  * O navegador inventa um SEGREDO e o guarda. Do segredo sai um CÓDIGO curto (K7F3-9QXM), que vai
    escrito na mensagem de um pagamento comum do dimdim. Antes de o dinheiro chegar, o servidor não
@@ -8,13 +9,16 @@ gente da comunidade com moedas da conta do sabiá.
    existe. Um pagamento nunca serve a dois pedidos, e daí em diante só o segredo manda nele.
  * Cada rede (Instagram, Telegram…) tem a sua vez, anotada ANTES do passo que não tem volta:
 
-     livre → preparing → sending → sent → deleting → deleted (→ de novo livre, uma vez)
+     livre → preparing → sending → sent → deleting → deleted (→ de novo livre, enquanto couber)
                │ morreu    │ recusou → failed (livre)
                ▼           ▼ não respondeu, ou morreu
              livre       unknown → alguém confere (settle) → sent ou failed
 
  * O que o pedido manda da conta do sabiá mora em out: os presentes OU a devolução, nunca os dois.
    Cada posição tem um número de uso único na moeda (coin.once), então repetir não paga duas vezes.
+ * until = quando acabam as 24 horas (contadas de quando o pagamento foi visto). live = a primeira
+   vez no ar numa rede social; gift_until = live + uma semana. Um pedido SEM until é de antes desta
+   regra e vale como valia: sem prazo, 2 publicações e 5 tentativas por rede, presentes sem fim.
 """
 from __future__ import annotations
 
@@ -34,11 +38,19 @@ import state
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"   # base32 de Crockford: sem I, L, O, U
 DEAD = 15 * 60        # uma publicação que não terminou neste tempo morreu no caminho
 RESEND = 150          # segundos antes de mandar de novo um envio que ainda não apareceu na rede
-MAX_POSTS = 2         # publicar, apagar e publicar corrigido, em cada rede
-MAX_TRIES = 5         # tentativas por rede: a recusa da rede não gasta o pagamento, mas tem fim
+WINDOW = 24 * 3600        # o que um pagamento compra, contado de quando ele é visto
+GIFT_WINDOW = 7 * 86400   # pra escolher quem ganha, contado da primeira vez no ar
+WINDOW_POSTS = 3          # publicações que saíram, por rede, num pedido com prazo
+WINDOW_TRIES = 5          # tentativas por rede, num pedido com prazo (por que não mais: IMAGES, abaixo)
+MAX_POSTS = 2         # …e num pedido sem prazo (de antes das 24 horas): publicar e corrigir
+MAX_TRIES = 5         # …idem: a recusa da rede não gasta o pagamento, mas tem fim
 MAX_REFUNDS = 5       # devoluções que uma pessoa pega sozinha por dia: os envios do dia são de todo mundo
-# As duas juntas também guardam a cota do Instagram (400 imagens por dia, até as que não saem): quem
-# erra de propósito e pega o dinheiro de volta gasta no máximo 6 pedidos × 5 tentativas × 11.
+IMAGES = 13           # o que uma tentativa gasta no Instagram, no máximo: 10 fotos e o carrossel, que é
+#                       refeito até 2 vezes quando uma marcação ou um colaborador é recusado (main.py)
+# As tentativas e as devoluções juntas também guardam a cota do Instagram (400 imagens por dia, até as
+# que não saem): quem erra de propósito e pega o dinheiro de volta gasta no máximo 6 pedidos × 5
+# tentativas × 13 = 390. Com 6 tentativas seriam 468: quem mudar um destes números refaz esta conta
+# (test_orders.py confere, e mede o que uma tentativa gasta de verdade).
 NOT_SOCIAL = ("gcal", "email")   # sozinhos não abrem os presentes: não são "o anúncio no ar"
 
 
@@ -89,7 +101,8 @@ def _owner(sha: str) -> str:
 def _new(p: dict, owner: str, tag: str) -> dict:
     """O pedido de um pagamento. Preço e presente ficam fixados aqui, na primeira vez que a página vê
     o pagamento: mudar a configuração depois não muda este pedido."""
-    return {"owner": owner, "code": tag, "from": p["from"], "value": p["value"], "at": int(time.time()),
+    now = int(time.time())
+    return {"owner": owner, "code": tag, "from": p["from"], "value": p["value"], "at": now, "until": now + WINDOW,
             "account": coin.account(), "gift_each": str(coin.units(coin.setting("gift_each"))),
             "gift_people": coin.setting("gift_people"), "channels": {}, "out": []}
 
@@ -138,6 +151,36 @@ def paid(secret: str) -> str:
 
 
 # ── a vez de cada rede ───────────────────────────────────────────────────────────────────────
+OVER = "As 24 horas deste pedido acabaram. Pra publicar de novo, faça outro pedido."
+
+
+def _timed(d: dict) -> bool:
+    """O pedido tem prazo? Os de antes das 24 horas não têm, e valem como valiam."""
+    return "until" in d
+
+
+def _over(d: dict) -> bool:
+    return _timed(d) and time.time() >= d["until"]
+
+
+def _limits(d: dict) -> Tuple[int, int]:
+    """(publicações, tentativas) por rede neste pedido."""
+    return (WINDOW_POSTS, WINDOW_TRIES) if _timed(d) else (MAX_POSTS, MAX_TRIES)
+
+
+def usable(pid: str) -> None:
+    """Ainda dá pra publicar com este pedido? Pra recusar antes de receber os arquivos; quem julga
+    mesmo é Ticket._begin."""
+    if _over(state.read(_order(pid)) or {}):
+        raise Refused(OVER, over=True)
+
+
+def _first_live(d: dict, channel: str, when: int) -> None:
+    """A primeira vez no ar numa rede social abre a semana dos presentes. Escrito uma vez só."""
+    if _timed(d) and channel not in NOT_SOCIAL and "live" not in d:
+        d["live"], d["gift_until"] = int(when), int(when) + GIFT_WINDOW
+
+
 def _st(c: dict) -> str:
     """O estado de uma rede, contando que a requisição que a ocupava pode ter morrido."""
     st, late = c.get("st", "free"), time.time() - c.get("at", 0) > DEAD
@@ -175,16 +218,22 @@ class Ticket:
         st = _st(c)
         if d.get("cancelled"):
             raise Refused("Este pedido foi devolvido. Pra publicar, faça outro.", 402, unpaid=True)
+        if _over(d):
+            raise Refused(OVER, over=True)
+        timed, (posts, tries) = _timed(d), _limits(d)
         if st in ("preparing", "sending", "deleting"):
             raise Refused("Ainda estou trabalhando nesta rede. Espere terminar.", busy=True)
         if st == "unknown":
             raise Refused("Não sei se a última tentativa saiu nesta rede. Confira antes de tentar de novo.",
                           unknown=True)
         if st == "sent":
-            raise Refused("Um pagamento vale uma publicação em cada rede, e nesta já saiu.")
-        if c["posts"] >= MAX_POSTS:
-            raise Refused("Este pedido já publicou e corrigiu nesta rede. Pra publicar outra vez, faça outro pedido.")
-        if c["tries"] >= MAX_TRIES:
+            raise Refused("Nesta rede o anúncio já está no ar. Pra corrigir, apague e publique de novo." if timed
+                          else "Um pagamento vale uma publicação em cada rede, e nesta já saiu.")
+        if c["posts"] >= posts:
+            raise Refused("Este pedido já publicou três vezes nesta rede. Pra publicar outra vez, faça outro pedido."
+                          if timed else
+                          "Este pedido já publicou e corrigiu nesta rede. Pra publicar outra vez, faça outro pedido.")
+        if c["tries"] >= tries:
             raise Refused("Esta rede já recusou vezes demais neste pedido. Fale com quem cuida do sabiá.")
         d["channels"][self.channel] = {"posts": c["posts"], "tries": c["tries"] + 1, "st": "preparing",
                                        "at": int(time.time()), "mark": self.mark}
@@ -197,10 +246,14 @@ class Ticket:
             mine = c.get("mark") == self.mark
             if st == "sending" and (not mine or d.get("cancelled")):
                 raise Refused("Esta publicação demorou demais e foi cancelada. Tente de novo.")
+            if st == "sending" and mine and _timed(d) and time.time() >= d["until"] + DEAD:
+                raise Refused(OVER, over=True)    # nada passa do ponto sem volta muito depois das 24 horas
             if not mine or c["st"] not in ("preparing", "sending"):
                 return None           # outra tentativa assumiu, ou o resultado já está anotado
             c.update(st=st, at=int(time.time()), **info)
             c["posts"] += st == "sent"
+            if st == "sent":
+                _first_live(d, self.channel, c["at"])
             return d
         if self.pid:
             _edit(self.pid, change)
@@ -221,7 +274,30 @@ class Ticket:
         self._step("unknown", why=why[:300])
 
 
-def settle(pid: str, channel: str, went_out: Optional[bool]) -> None:
+def _taken(media_id) -> str:
+    return "taken/" + (re.sub(r"[^0-9a-z]", "", str(media_id).lower()) or "0")
+
+
+def take(media_id, owner: dict) -> bool:
+    """Este post do Instagram é desta tentativa deste pedido? O primeiro que anota fica com ele, pra
+    sempre: um post tem um dono só."""
+    mine = {k: owner[k] for k in ("order", "channel", "mark")}
+    there = state.change(_taken(media_id), lambda d: None if d else mine) or {}
+    return (there.get("order"), there.get("mark")) == (mine["order"], mine["mark"])
+
+
+def free(owner: dict, known=frozenset()):
+    """post → ele pode ser o desta tentativa? Não, se já é de outro pedido ou de outra publicação deste
+    (taken/), nem se o dataset já o conhece (known: tudo que saiu pelo sabiá, com ou sem pedido)."""
+    def ok(post: dict) -> bool:
+        if str(post.get("id", "")) in known:
+            return False
+        got = state.read(_taken(post.get("id", "")))
+        return not got or (got.get("order"), got.get("mark")) == (owner["order"], owner["mark"])
+    return ok
+
+
+def settle(pid: str, channel: str, went_out: Optional[bool], known=frozenset()) -> None:
     """Resolve uma rede em "não sei se saiu". O Instagram responde sozinho; nas outras vale a palavra
     de quem publicou: dizer que não saiu devolve a vez, mas o pedido não pode mais ser devolvido."""
     doc = state.read(_order(pid)) or {}
@@ -230,7 +306,12 @@ def settle(pid: str, channel: str, went_out: Optional[bool]) -> None:
         raise Refused("Não há dúvida pra resolver nesta rede.")
     url, asked = "", channel not in ("instagram", "reel")
     if not asked:
-        went_out, media = instagram.went_out(c.get("ref", ""))
+        owner = {"order": pid, "channel": channel, "mark": c.get("mark", "")}
+        for _ in range(2):            # um post que outro pedido pegou neste instante: pergunta de novo
+            went_out, media = instagram.went_out(c.get("ref", ""), free(owner, known))
+            if not media.get("id") or take(media["id"], owner):
+                break
+            went_out, media = None, {}
         if went_out is None:
             raise Refused("O Instagram ainda não sabe dizer. Tente de novo em uns minutos; se continuar "
                           "assim, fale com quem cuida do sabiá.", unknown=True)
@@ -242,8 +323,11 @@ def settle(pid: str, channel: str, went_out: Optional[bool]) -> None:
         now = d["channels"][channel]
         if now.get("mark") != c.get("mark") or _st(now) != "unknown":
             return None
+        left = now.get("at", 0)        # quando a tentativa ficou em dúvida: foi aí que saiu, se saiu
         now.update(st="sent" if went_out else "failed", at=int(time.time()), url=url, iri="")
         now["posts"] += bool(went_out)
+        if went_out:
+            _first_live(d, channel, left or now["at"])
         if asked and not went_out:
             d["doubt"] = True
         return d
@@ -260,6 +344,8 @@ def deleting(pid: str, iri: str) -> str:
         if not iri or not found[0]:
             raise Refused("Só quem publicou este anúncio, ou quem cuida do sabiá, pode apagar.", 403)
         c = d["channels"][found[0]]
+        if _over(d):
+            raise Refused("As 24 horas deste pedido acabaram. Pra apagar agora, fale com quem cuida do sabiá.", 403)
         if d["out"]:
             raise Refused("Depois de dar os presentes, só quem cuida do sabiá apaga o anúncio.", 403)
         if c["st"] not in ("sent", "deleting"):
@@ -310,6 +396,18 @@ def _why_no_gifts(d: dict) -> str:
     return ""
 
 
+def _gift_until(d: dict) -> Optional[int]:
+    """Até quando dá pra escolher quem ganha. None = sem prazo (pedido antigo, ou ainda não foi ao ar)."""
+    if not _timed(d) or "live" not in d:
+        return None
+    return d.get("gift_until", d["live"] + GIFT_WINDOW)
+
+
+def _gifts_over(d: dict) -> bool:
+    until = _gift_until(d)
+    return until is not None and time.time() >= until
+
+
 def _seen_as(name: str) -> str:
     """O texto como se lê de relance: sem maiúsculas, acento, espaço, traço nem caracteres invisíveis."""
     return "".join(c for c in unicodedata.normalize("NFKD", name).casefold() if unicodedata.category(c)[0] in "LNS")
@@ -344,6 +442,8 @@ def give(pid: str, to: List[str]) -> None:
         new = [a for a in chosen if a not in [o["to"] for o in d["out"]]]
         if not new:
             return None
+        if _gifts_over(d):
+            raise Refused("O prazo pra dar os presentes deste anúncio acabou. Era de uma semana.")
         if any(a not in allowed for a in new):
             raise Refused("Escolha pessoas do dimdim, e não você.", 400)
         if len(d["out"]) + len(new) > d["gift_people"]:
@@ -394,10 +494,14 @@ def refund(pid: str, secret: str = "") -> None:
 
 def deliver(pid: str, alone: bool = False) -> None:
     """Manda o que este pedido deve e ainda não chegou, e risca o que já chegou. alone = quem pagou
-    está pegando o dinheiro de volta sozinho: conta no limite do dia dessa pessoa."""
+    está pegando o dinheiro de volta sozinho: conta no limite do dia dessa pessoa.
+
+    Nada aqui roda sozinho: só quando alguém pede (give, refund). Um envio que ficou esperando (o
+    limite do dia, o dimdim fora do ar) sai na próxima vez que a pessoa tocar em "Tentar de novo"."""
     doc = state.read(_order(pid)) or {"out": []}
     if doc["out"] and doc["account"] != coin.account():
         raise Refused(OLD_ACCOUNT)
+    back = bool(doc.get("cancelled"))     # é a devolução: quem espera não lê sobre presente
     for i, slot in enumerate(doc["out"]):
         if slot["done"]:
             continue
@@ -413,7 +517,15 @@ def deliver(pid: str, alone: bool = False) -> None:
                     _slot(pid, i, at=0)
                     raise Refused(f"A devolução está anotada, mas são até {MAX_REFUNDS} por dia pra cada pessoa. "
                                   "Peça de novo amanhã, ou fale com quem cuida do sabiá.", 429)
-                _slot(pid, i, hash=coin.send(slot["to"], int(slot["value"]), nonce))
+                # Os outros envios do pedido que ainda não chegaram, lidos DEPOIS de ficar com a vez deste:
+                # outro toque (outra aba, outro aparelho) pode ter mandado um desde que este começou, e de
+                # dois toques que se cruzam pelo menos um vê a vez do outro. ahead = já têm quem os mande;
+                # later = ainda vão ser feitos. Qual deles já saiu da conta, quem diz é a rede (coin._spare).
+                rest = [(coin.once(f"{pid}:{j}"), int(s["value"]), bool(s["at"] or s.get("hash")))
+                        for j, s in enumerate((state.read(_order(pid)) or doc)["out"]) if j != i and not s["done"]]
+                tx = coin.send(slot["to"], int(slot["value"]), nonce, later=[(n, v) for n, v, gone in rest if not gone],
+                               ahead=[(n, v) for n, v, gone in rest if gone], back=back)
+                _slot(pid, i, hash=tx)
         except coin.Trouble as exc:
             if exc.sure:              # recusa clara: não precisa esperar pra tentar de novo
                 _slot(pid, i, at=0)
@@ -465,8 +577,10 @@ def view(secret: str) -> dict:
         "pay": f"{coin.setting('app')}/#/pay?to={coin.account()}&amount={price}&msg={quote(message, safe='')}",
         "paid": doc is not None, "trouble": trouble, "channels": {}, "returned": None, "refundable": False,
         "gifts": {"each": coin.text(coin.units(coin.setting("gift_each"))),
-                  "people": coin.setting("gift_people"), "open": False, "why": "", "to": []},
+                  "people": coin.setting("gift_people"), "open": False, "why": "", "to": [], "until": None,
+                  "total": coin.text(coin.units(coin.setting("gift_each")) * coin.setting("gift_people"))},
         "extras": _extras(pid, tag, _sha(secret)),
+        "now": int(time.time()), "until": None, "over": False,
     }
     if doc is None:
         return out
@@ -476,15 +590,19 @@ def view(secret: str) -> dict:
     states = {ch: _st(c) for ch, c in doc["channels"].items()}
     out["price"] = coin.text(int(doc["value"]))
     out["from"] = coin.checksum(doc["from"])
+    posts, tries = _limits(doc)
+    out.update(until=doc.get("until"), over=_over(doc))
     out["channels"] = {ch: {"st": states[ch], "url": c.get("url", ""), "iri": c.get("iri", ""),
-                            "why": c.get("why", ""), "again": c["posts"] < MAX_POSTS and c["tries"] < MAX_TRIES}
+                            "why": c.get("why", ""), "left": max(posts - c["posts"], 0),
+                            "again": c["posts"] < posts and c["tries"] < tries and not out["over"]}
                        for ch, c in doc["channels"].items()}
     if doc.get("cancelled"):
         out["returned"] = sending[0]
     else:
-        why = _why_no_gifts(doc)
+        why = _why_no_gifts(doc) or ("O prazo pra dar os presentes acabou." if _gifts_over(doc) else "")
         out["gifts"].update(each=coin.text(int(doc["gift_each"])), people=doc["gift_people"],
-                            open=not why, why=why, to=sending)
+                            total=coin.text(int(doc["gift_each"]) * doc["gift_people"]),
+                            open=not why, why=why, to=sending, until=_gift_until(doc))
         out["refundable"] = not doc["out"] and not doc.get("doubt") and all(
             st in ("free", "failed") and not doc["channels"][ch]["posts"] for ch, st in states.items())
     return out
@@ -544,6 +662,7 @@ def listing(q: str = "", limit: int = 60) -> List[dict]:
                     "value": coin.text(int(p["value"])), "text": p["text"], "order": bool(doc and doc["owner"]),
                     "returned": _went(doc["out"][0]) if doc and doc.get("cancelled") else "",
                     "channels": {ch: _st(c) for ch, c in doc["channels"].items()} if doc else {},
+                    "until": doc.get("until") if doc else None, "gift_until": _gift_until(doc) if doc else None,
                     "gifts": 0 if not doc or doc.get("cancelled") else len(doc["out"])})
     return got
 
@@ -556,6 +675,6 @@ def release(pid: str, channel: str) -> None:
             raise Refused("Ainda estou trabalhando nesta rede. Espere terminar.")
         if _st(c) == "unknown":
             d["doubt"] = True         # pode estar no ar: publicar de novo dá, pegar o dinheiro de volta não
-        c.update(st="failed", mark="", at=int(time.time()), why="", tries=0, posts=min(c["posts"], MAX_POSTS - 1))
+        c.update(st="failed", mark="", at=int(time.time()), why="", tries=0, posts=min(c["posts"], _limits(d)[0] - 1))
         return d
     _edit(pid, change)

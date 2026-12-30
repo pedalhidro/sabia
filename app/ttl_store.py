@@ -561,6 +561,13 @@ def app_posts(g: rdflib.Graph) -> List[dict]:
     return posts
 
 
+def media_ids(g: rdflib.Graph) -> frozenset:
+    """Os ids, no Instagram, de tudo que saiu por aqui (posts e Reels, com ou sem pedido pago): um
+    post que o dataset já conhece nunca é "o que acabou de sair" de outra publicação."""
+    reels = (g.value(s, PH.providerMessageId) for s in g.subjects(RDF.type, CHANNELS["reel"]["cls"]))
+    return frozenset(str(i) for i in (*g.objects(None, PH.instagramMediaId), *reels) if i)
+
+
 def set_metrics(g: rdflib.Graph, iri: str, likes: int, comments: int, views: int) -> None:
     s = URIRef(iri)
     for p in (PH.likeCount, PH.commentCount, PH.viewCount):
