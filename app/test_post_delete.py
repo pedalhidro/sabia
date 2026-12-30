@@ -155,6 +155,7 @@ check("nenhum tipo inferido persistido", not leaked, str(leaked))
 
 print("\n5) trava de engajamento (post popular, DEPOIS de um apagar)")
 API["metrics"]["MEDIA2"] = {"like_count": 100, "comments_count": 50}
+main._grid_changed()   # a grade vale por 1 minuto; a trava do apagar sempre mede na hora
 grid = client.get("/api/posts").json()
 check("grade marca como não-removível", grid[0]["deletable"] is False)
 r = client.post("/api/posts/delete", data={"shortcode": shortcodes["post carrossel"]})

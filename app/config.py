@@ -3,6 +3,7 @@ Cloud Run (GCS, live publishing) with no code changes — only env vars differ.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -94,9 +95,23 @@ class Config:
 
     PORT = int(os.environ.get("PORT", "8080"))  # Cloud Run injects PORT
 
-    # Shared password (HTTP Basic). When set, every request needs it — this is
-    # what guards the public Cloud Run URL. Empty = no gate (local dev).
+    # Shared password (HTTP Basic). When set, every request needs it, reading
+    # included. Empty = the page is public; who may PUBLISH is decided below.
     APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+
+    # ── Quem pode publicar (access.py, orders.py, coin.py) ───────────────────
+    # As regras moram num arquivo do repo (mudar o preço ou o modo = um commit);
+    # os segredos, no ambiente. Com "senha" ou "pago" e um segredo faltando,
+    # publicar fica FECHADO — nunca livre.
+    HIDRO = json.loads(Path(os.environ.get("HIDROREAIS_FILE", REPO_ROOT / "app" / "hidroreais.json"))
+                       .read_text(encoding="utf-8"))
+    PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://sabia.pedalhidrografi.co")
+    ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")      # quem cuida do sabiá
+    BOT_PASSWORD = os.environ.get("BOT_PASSWORD", "")          # o robô do Telegram (pedalbot)
+    SABIA_WALLET_KEY = os.environ.get("SABIA_WALLET_KEY", "")  # conta do sabiá no dimdim
+    # Estado privado (state.py): bucket próprio, NUNCA o das imagens (público).
+    STATE_BUCKET = os.environ.get("STATE_BUCKET", "")
+    STATE_DIR = os.environ.get("STATE_DIR", "")                # desenvolvimento e testes
 
     @classmethod
     def using_gcs(cls) -> bool:

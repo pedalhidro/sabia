@@ -14,3 +14,7 @@ google-cloud-storage>=2.16
 anthropic>=0.116
 # optional: live SHACL check after each publish (pin exato — ver nota acima)
 pyshacl==0.31.0
+# hidroreais (coin.py): assinar e conferir na curva da Ethereum, sem trazer uma
+# biblioteca de carteira inteira pra um processo que guarda uma chave.
+coincurve==21.0.0
+pycryptodome==3.24.1

@@ -579,5 +579,102 @@ r = client.post("/api/alt-suggest", files={"image": ("f.png", PNG, "image/png")}
 check("sem ANTHROPIC_API_KEY → 503", r.status_code == 503, f"got {r.status_code}")
 _Cfg.ANTHROPIC_API_KEY = _old_key
 
+print("\n10) o passo sem volta: avisa antes dele, e distingue “recusou” de “não sei”")
+import urllib.error as _ue  # noqa: E402
+instagram.time = type("T", (), {"time": staticmethod(__import__("time").time), "sleep": staticmethod(lambda s: None)})
+BLOB = [("f.png", PNG, "image/png")]
+IMG = ["https://img.example/f.png"]
+EVERY = {
+    "whatsapp": {"text": "oi"}, "telegram": {"text": "oi", "image_urls": IMG}, "mastodon": {"text": "oi", "blobs": BLOB, "alts": ["x"]},
+    "reddit": {"title": "t", "text": "oi"}, "email": {"title": "t", "text": "oi"},
+    "gcal": {"title": "t", "event_start": "2027-01-01T08:00", "event_end": "2027-01-01T11:00"},
+    "reel": {"text": "oi", "image_urls": ["https://img.example/v.mp4"]}, "instagram": {}}
+
+
+def go(ch, before):
+    """Publica em ch com a rede de mentira; devolve o erro que deu (ou None)."""
+    try:
+        if ch == "instagram":
+            instagram.publish(IMG, "oi", before=before)
+        else:
+            channels.publish(ch, before=before, **EVERY[ch])
+    except Exception as exc:  # noqa: BLE001
+        return exc
+
+
+class Broken(FakeSMTP):
+    """SMTP que falha do jeito encomendado em login ou no envio."""
+    at = "", None
+    def login(self, u, p): self.trip("before")
+    def send_message(self, msg): self.trip("after") or SMTP_SENT.append(msg)
+    def __exit__(self, *a): self.trip("bye")
+    def trip(self, where):
+        if Broken.at[0] == where:
+            raise Broken.at[1]
+
+
+def faulty(state, where, error):
+    """A rede de mentira que falha antes ou depois do aviso."""
+    def urlopen(req, *a, **kw):
+        url = req if isinstance(req, str) else req.full_url
+        final = state["warned"] and not isinstance(req, str) and req.get_method() == "POST"
+        if (where == "after" and final) or (where == "before" and not state["warned"]):
+            raise error() if callable(error) else error
+        if "graph." in url and url.split("/v21.0/", 1)[1].partition("?")[0].endswith("/media") and not isinstance(req, str):
+            return _json({"id": "REELCONTAINER"})
+        return fake_urlopen(req, *a, **kw)
+    return urlopen
+
+
+def http(code, body=b'{"error": {"message": "x", "code": 9}}'):
+    return lambda: _ue.HTTPError("https://x.example", code, "x", {}, io.BytesIO(body))
+
+
+assert set(EVERY) == set(ttl_store.CHANNELS) | {"instagram"}, "canal novo: ponha em EVERY"
+smtp_ok = channels.smtplib.SMTP
+for ch in EVERY:
+    state = {"warned": 0}
+
+    def warn(_ref=""):
+        state["warned"] += 1
+
+    def refuse(_ref=""):
+        raise RuntimeError("não deu pra anotar")
+
+    def swap(where="", error=None, smtp=None):
+        state["warned"] = 0
+        channels.urllib.request.urlopen = instagram.urllib.request.urlopen = faulty(state, where, error)
+        channels.smtplib.SMTP = Broken
+        Broken.at = where, smtp
+
+    swap()
+    n, mails = len(CALLS), len(SMTP_SENT)
+    ok = go(ch, warn)
+    check(f"{ch}: avisa uma vez, e publica", ok is None and state["warned"] == 1, repr(ok))
+    posts = len([1 for u, _ in CALLS[n:]]) + len(SMTP_SENT) - mails
+    n, mails = len(CALLS), len(SMTP_SENT)
+    got = go(ch, refuse)
+    fewer = len(CALLS) - n + len(SMTP_SENT) - mails
+    check(f"{ch}: se o aviso falha, o passo sem volta não acontece", isinstance(got, RuntimeError)
+          and not isinstance(got, instagram.PublishError) and len(SMTP_SENT) == mails and fewer < posts, f"{fewer} de {posts}")
+    smtp = channels.smtplib
+    for what, where, error, mail, unsure in (
+            ("demorou demais", "after", TimeoutError("t"), TimeoutError("t"), True),
+            ("caiu no meio", "after", ConnectionResetError("r"), smtp.SMTPServerDisconnected("r"), True),
+            ("erro do lado de lá", "after", http(502, b"<html>"), OSError("x"), True),
+            ("recusa clara", "after", http(400), smtp.SMTPDataError(554, b"no"), False),
+            ("falha antes do aviso", "before", TimeoutError("t"), TimeoutError("t"), False)):
+        if ch in ("whatsapp", "telegram", "gcal") and where == "before":
+            continue                  # não falam com a rede antes
+        swap(where, error, mail)
+        got = go(ch, warn)
+        check(f"{ch}: {what} → {'não sei' if unsure else 'não saiu'}",
+              isinstance(got, instagram.PublishError) and isinstance(got, instagram.Unsure) == unsure
+              and state["warned"] == (where == "after"), repr(got))
+swap("bye", None, OSError("caiu na despedida"))
+check("e-mail: cair na despedida não desfaz o envio", go("email", lambda *_: None) is None)
+channels.smtplib.SMTP = smtp_ok
+channels.urllib.request.urlopen = instagram.urllib.request.urlopen = fake_urlopen
+
 print("\n" + ("TUDO PASSOU" if not FAILURES else f"{len(FAILURES)} FALHAS: {FAILURES}"))
 sys.exit(1 if FAILURES else 0)

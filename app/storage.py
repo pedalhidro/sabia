@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import mimetypes
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -68,22 +69,38 @@ def read_image(url: str) -> Optional[tuple]:
 
 
 # ── Dataset TTL ──────────────────────────────────────────────────────────────
-def read_ttl() -> str:
+# A gravação leva a VERSÃO que foi lida: se outra requisição (ou outra instância)
+# gravou no meio, write_ttl devolve False e quem chama relê e refaz — sem isso o
+# segundo a gravar apagava em silêncio o anúncio do primeiro.
+_local_lock = threading.Lock()
+
+
+def read_ttl() -> tuple[str, int]:
+    """(texto, versão). Versão 0 = ainda não existe."""
     uri = Config.DATA_TTL
     if uri.startswith("gs://"):
         return _gcs_read_text(uri)
     p = Path(uri)
-    return p.read_text(encoding="utf-8") if p.exists() else ""
+    try:
+        return p.read_text(encoding="utf-8"), p.stat().st_mtime_ns
+    except FileNotFoundError:
+        return "", 0
 
 
-def write_ttl(text: str) -> None:
+def write_ttl(text: str, version: int) -> bool:
+    """Grava se ninguém gravou desde a versão lida; senão devolve False."""
     uri = Config.DATA_TTL
     if uri.startswith("gs://"):
-        _gcs_write_text(uri, text)
-    else:
-        p = Path(uri)
+        return _gcs_write_text(uri, text, version)
+    p = Path(uri)
+    with _local_lock:
+        if (p.stat().st_mtime_ns if p.exists() else 0) != version:
+            return False
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8")
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(p)
+        return True
 
 
 def _split_gs(uri: str) -> tuple[str, str]:
@@ -92,15 +109,21 @@ def _split_gs(uri: str) -> tuple[str, str]:
     return bucket, key
 
 
-def _gcs_read_text(uri: str) -> str:
+def _gcs_read_text(uri: str) -> tuple[str, int]:
+    from google.api_core.exceptions import NotFound
     from google.cloud import storage
 
     bucket_name, key = _split_gs(uri)
     blob = storage.Client().bucket(bucket_name).blob(key)
-    return blob.download_as_text() if blob.exists() else ""
+    try:
+        raw = blob.download_as_bytes()
+    except NotFound:
+        return "", 0
+    return raw.decode("utf-8"), int(blob.generation)   # vem no cabeçalho da mesma resposta
 
 
-def _gcs_write_text(uri: str, text: str) -> None:
+def _gcs_write_text(uri: str, text: str, version: int) -> bool:
+    from google.api_core.exceptions import PreconditionFailed
     from google.cloud import storage
 
     bucket_name, key = _split_gs(uri)
@@ -110,4 +133,8 @@ def _gcs_write_text(uri: str, text: str) -> None:
     # cache e regrava perderia anúncios gravados nesse meio-tempo. As imagens
     # (posts/*) podem cachear à vontade (nome único, imutável); o dataset não.
     blob.cache_control = "no-cache"
-    blob.upload_from_string(text, content_type="text/turtle")
+    try:
+        blob.upload_from_string(text, content_type="text/turtle", if_generation_match=version)
+        return True
+    except PreconditionFailed:
+        return False

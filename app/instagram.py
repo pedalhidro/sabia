@@ -15,7 +15,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import List, Optional
+from datetime import datetime
+from typing import Callable, List, Optional, Tuple
 
 from config import Config
 
@@ -29,7 +30,15 @@ _HTTP_TIMEOUT = 25
 
 
 class PublishError(RuntimeError):
-    pass
+    """A rede recusou, ou nada chegou nela: não saiu."""
+
+
+class Unsure(PublishError):
+    """O passo que não tem volta foi dado e a rede não respondeu: pode ter saído ou não."""
+
+
+def nothing(_ref: str = "") -> None:
+    """O aviso "vou publicar agora" de quem não precisa anotar nada (ver orders.Ticket.sending)."""
 
 
 def _base(token: str) -> str:
@@ -37,7 +46,8 @@ def _base(token: str) -> str:
     return IG_HOST if (token or "").startswith("IG") else FB_HOST
 
 
-def _post(path: str, params: dict) -> dict:
+def _post(path: str, params: dict, final: bool = False) -> dict:
+    """final = este é o passo que põe no ar: sem resposta clara, o erro é Unsure."""
     base = _base(params.get("access_token", ""))
     data = urllib.parse.urlencode(params).encode()
     req = urllib.request.Request(f"{base}/{path}", data=data, method="POST")
@@ -45,14 +55,20 @@ def _post(path: str, params: dict) -> dict:
         with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
             return json.load(resp)
     except urllib.error.HTTPError as exc:  # type: ignore[attr-defined]
+        raw = exc.read()
         try:
-            err = json.load(exc).get("error", {})
+            err = json.loads(raw).get("error", {})
         except Exception:
-            err = {"message": exc.read().decode("utf-8", "replace")[:500]}
-        raise PublishError(
+            err = {"message": raw.decode("utf-8", "replace")[:500]}
+        # 5xx, ou os códigos "erro inesperado, tente de novo" (1, 2, -1): a Meta às vezes
+        # responde isso DEPOIS de publicar.
+        vague = exc.code >= 500 or err.get("is_transient") or err.get("code") in (1, 2, -1)
+        raise (Unsure if final and vague else PublishError)(
             f"IG API HTTP {exc.code}: {err.get('message')} "
             f"(code={err.get('code')}, subcode={err.get('error_subcode')})"
         )
+    except (OSError, ValueError) as exc:   # rede, timeout, resposta que não é JSON
+        raise (Unsure if final else PublishError)(f"O Instagram não respondeu direito: {exc}")
 
 
 def _get(path: str, params: dict) -> dict:
@@ -169,6 +185,7 @@ def publish(
     location_id: Optional[str] = None,
     user_tags: Optional[List[str]] = None,      # usernames to tag on the image
     collaborators: Optional[List[str]] = None,  # usernames invited to collab
+    before: Callable[[str], None] = nothing,    # chamado logo antes do passo sem volta
 ) -> dict:
     """Publish a post. Returns {"id", "permalink", "dry_run"}."""
     # The Instagram-Login API needs the NUMERIC id or "me" — never a username.
@@ -215,13 +232,58 @@ def publish(
     # Containers are processed asynchronously — publishing too early returns
     # 9007 "Media ID is not available". Wait until the container is FINISHED.
     _wait_ready(creation_id, token)
-    result = _post(f"{user}/media_publish", {"creation_id": creation_id, "access_token": token})
-    media_id = result["id"]
-    info = _get_permalink(user, token, media_id)
-    return {"id": media_id, "permalink": info, "dry_run": False}
+    return _go_live(user, token, creation_id, before)
 
 
-def publish_reel(video_url: str, caption: str) -> dict:
+def _go_live(user: str, token: str, creation_id: str, before: Callable[[str], None]) -> dict:
+    """O passo sem volta: põe o container no ar. Sem resposta clara, pergunta ao próprio
+    container se ele foi publicado antes de dizer que não sabe."""
+    before(creation_id)
+    since = time.time()
+    try:
+        media_id = _post(f"{user}/media_publish",
+                         {"creation_id": creation_id, "access_token": token}, final=True).get("id")
+        if not media_id:
+            raise Unsure("O Instagram não disse o id do que publicou.")
+    except Unsure:
+        for wait in (3, 6, 10):
+            time.sleep(wait)
+            out, media = went_out(creation_id, since)
+            if out:
+                return {"id": media.get("id", ""), "permalink": media.get("permalink", ""), "dry_run": False}
+        raise
+    return {"id": media_id, "permalink": _get_permalink(user, token, media_id), "dry_run": False}
+
+
+def went_out(creation_id: str, since: float) -> Tuple[Optional[bool], dict]:
+    """O container foi publicado? (True, mídia) / (False, {}) / (None, {}) = não deu pra saber.
+    A mídia ({id, permalink}) é a mais antiga da conta desde o instante since; pode faltar."""
+    token = Config.IG_ACCESS_TOKEN
+    if Config.DRY_RUN or not creation_id or not token:
+        return None, {}
+    try:
+        status = _get(creation_id, {"fields": "status_code", "access_token": token}).get("status_code")
+    except (OSError, ValueError):
+        return None, {}
+    if status != "PUBLISHED":
+        return (False, {}) if status in ("FINISHED", "IN_PROGRESS", "ERROR", "EXPIRED") else (None, {})
+    try:
+        recent = _get("me/media", {"fields": "id,permalink,timestamp", "limit": 10, "access_token": token})
+        new = [m for m in recent.get("data", []) if _epoch(m.get("timestamp")) >= since - 60]
+        return True, min(new, key=lambda m: _epoch(m.get("timestamp"))) if new else {}
+    except (OSError, ValueError):
+        return True, {}
+
+
+def _epoch(timestamp) -> float:
+    """"2026-12-30T12:00:00+0000" (o formato da Meta) → segundos."""
+    try:
+        return datetime.strptime(str(timestamp), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except ValueError:
+        return 0.0
+
+
+def publish_reel(video_url: str, caption: str, before: Callable[[str], None] = nothing) -> dict:
     """Publish a Reel: container media_type=REELS → wait → publish.
 
     A legenda é o MESMO campo caption dos posts (hashtags, @menções — tudo
@@ -250,9 +312,7 @@ def publish_reel(video_url: str, caption: str) -> dict:
         "access_token": token,
     })["id"]
     _wait_ready(creation_id, token, attempts=60, delay=3.0)
-    result = _post(f"{user}/media_publish", {"creation_id": creation_id, "access_token": token})
-    media_id = result["id"]
-    return {"id": media_id, "permalink": _get_permalink(user, token, media_id), "dry_run": False}
+    return _go_live(user, token, creation_id, before)
 
 
 def _wait_ready(container_id: str, token: str, attempts: int = 20, delay: float = 2.0) -> None:

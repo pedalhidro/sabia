@@ -96,7 +96,7 @@ def _add_secret_version(secret_id: str, value: str) -> str:
         f"/secrets/{secret_id}:addVersion",
         method="POST",
         headers={"Authorization": f"Bearer {_adc_token()}",
-                 "Content-Type": "application/json"},
+                 "Content-Type": "application/json"}, timeout=30,
         data=json.dumps({"payload": {
             "data": base64.b64encode(value.encode()).decode()}}).encode())
     return res.get("name", "")
@@ -125,7 +125,7 @@ def refresh_ig_token() -> dict:
     url = REFRESH_URL + "?" + urllib.parse.urlencode(
         {"grant_type": "ig_refresh_token", "access_token": Config.IG_ACCESS_TOKEN})
     try:
-        res = _get_json(url)
+        res = _get_json(url, timeout=30)
     except urllib.error.HTTPError as exc:
         msg = _http_error_message(exc)
         # Token com menos de 24h não renova — não é falha, é cedo demais.
@@ -136,8 +136,8 @@ def refresh_ig_token() -> dict:
                 "atualize o .env e rode RESET_IG_TOKEN=1 ./deploy.sh."
                 if "expire" in msg.lower() or "session" in msg.lower() else "")
         return {"ok": False, "refreshed": False, "error": f"refresh recusado: {msg}{hint}"}
-    except urllib.error.URLError as exc:
-        return {"ok": False, "refreshed": False, "error": f"graph.instagram.com inacessível: {exc.reason}"}
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "refreshed": False, "error": f"graph.instagram.com inacessível: {exc}"}
 
     new = res.get("access_token", "")
     if not new:
@@ -155,8 +155,9 @@ def refresh_ig_token() -> dict:
             out["env_file"] = str(ENV_PATH)
     except Exception as exc:
         # Renovou em memória mas não persistiu: a próxima instância volta pro
-        # token antigo (ainda válido). Fica visível na resposta pra não passar
-        # batido — em geral é a IAM do secretVersionAdder faltando.
+        # token antigo, que morre em 60 dias. É FALHA (o job fica vermelho no
+        # Cloud Scheduler) — em geral é a IAM do secretVersionAdder faltando.
+        out["ok"] = False
         out["persist_error"] = str(exc)[:300]
     return out
 

@@ -6,10 +6,12 @@ and gs:// URIs).
 """
 from __future__ import annotations
 
+import random
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
 import rdflib
 from rdflib import RDF, BNode, Literal, URIRef
@@ -174,22 +176,36 @@ def post_iri(shortcode: str) -> URIRef:
 
 
 def load_dataset() -> rdflib.Graph:
+    return _parse(storage.read_ttl()[0])
+
+
+def _parse(text: str) -> rdflib.Graph:
     g = ttl_common.new_graph()
-    text = storage.read_ttl()
     if text.strip():
         g.parse(data=text, format="turtle")
     _strip_inferred(g)  # cura arquivos escritos por versões que os persistiam
     return g
 
 
+def update(edit: Callable[[rdflib.Graph], None]) -> str:
+    """Aplica edit(grafo) no dataset e grava. Se alguém gravou no meio, relê e refaz em cima do
+    que ficou — então edit pode rodar mais de uma vez, e não pode acrescentar de novo o que já
+    está lá. Devolve o Turtle gravado."""
+    for n in range(8):
+        text, version = storage.read_ttl()
+        g = _parse(text)
+        edit(g)
+        out = g.serialize(format="turtle")
+        if storage.write_ttl(out, version):
+            return out
+        time.sleep(random.uniform(0.05, 0.3) * (n + 1))
+    raise RuntimeError("o dataset está ocupado demais; tente de novo")
+
+
 def _strip_inferred(g: rdflib.Graph) -> None:
     for cls in INFERRED_CLASSES:
         for t in list(g.triples((None, RDF.type, cls))):
             g.remove(t)
-
-
-def save_dataset(g: rdflib.Graph) -> None:
-    storage.write_ttl(g.serialize(format="turtle"))
 
 
 def add_published_post(
@@ -209,7 +225,6 @@ def add_published_post(
     when: Optional[datetime] = None,
 ) -> str:
     """Add the post to the dataset and return the serialized Turtle."""
-    g = load_dataset()
     post = ttl_common.Post(
         shortcode=shortcode,
         caption=caption,
@@ -221,28 +236,29 @@ def add_published_post(
         collaborators=collaborators or [],
         is_posted=is_posted,
     )
-    ttl_common.add_post(g, post)
-
     iri = ttl_common.post_iri(shortcode)
-    g.add((iri, PH.managedByApp, Literal(True)))  # ownership: published via this app
-    # Texto alternativo: o ttl_common monta a lista de imagens; anota depois,
-    # membro a membro (a Graph API do IG não aceita alt — fica só no registro).
-    if image_alts:
-        head = g.value(iri, SCHEMA.image)
-        if head is not None:
-            for i, member in enumerate(Collection(g, head)):
-                if i < len(image_alts) and (image_alts[i] or "").strip():
-                    g.add((member, SCHEMA.description, Literal(image_alts[i].strip())))
-    if media_id:
-        g.add((iri, PH.instagramMediaId, Literal(media_id)))
-    if permalink:
-        g.add((iri, PH.permalink, Literal(permalink, datatype=XSD.anyURI)))
-    if derived_from:
-        g.add((iri, PROV.wasDerivedFrom, URIRef(derived_from)))
 
-    out = g.serialize(format="turtle")
-    storage.write_ttl(out)
-    return out
+    def edit(g: rdflib.Graph) -> None:
+        if (iri, RDF.type, PH.InstagramPost) in g:
+            return                    # já gravado (a resposta da gravação se perdeu)
+        ttl_common.add_post(g, post)
+        g.add((iri, PH.managedByApp, Literal(True)))  # ownership: published via this app
+        # Texto alternativo: o ttl_common monta a lista de imagens; anota depois,
+        # membro a membro (a Graph API do IG não aceita alt — fica só no registro).
+        if image_alts:
+            head = g.value(iri, SCHEMA.image)
+            if head is not None:
+                for i, member in enumerate(Collection(g, head)):
+                    if i < len(image_alts) and (image_alts[i] or "").strip():
+                        g.add((member, SCHEMA.description, Literal(image_alts[i].strip())))
+        if media_id:
+            g.add((iri, PH.instagramMediaId, Literal(media_id)))
+        if permalink:
+            g.add((iri, PH.permalink, Literal(permalink, datatype=XSD.anyURI)))
+        if derived_from:
+            g.add((iri, PROV.wasDerivedFrom, URIRef(derived_from)))
+
+    return update(edit)
 
 
 # ── Demais canais: gravar e listar anúncios ───────────────────────────────────
@@ -271,66 +287,70 @@ def add_channel_announcement(
     post universal de origem (prov:wasDerivedFrom); event_* são os campos do
     evento de agenda (gcal). Devolve o Turtle."""
     spec = CHANNELS[channel]
-    g = load_dataset()
-    iri = URIRef(PH[f"{spec['prefix']}-{slug}"])
+    iri = channel_iri(channel, slug)
+    now = when or datetime.now(timezone.utc)
 
-    g.add((iri, RDF.type, spec["cls"]))
-    g.add((iri, DCTERMS.date, Literal((when or datetime.now(timezone.utc)).isoformat(),
-                                      datatype=XSD.dateTime)))
-    g.add((iri, PH.isPosted, Literal(bool(is_posted))))
-    g.add((iri, PH.managedByApp, Literal(True)))
-    if title:
-        g.add((iri, DCTERMS.title, Literal(title)))
-    if text:
-        g.add((iri, spec["text_prop"], Literal(text)))
-    if event_start:
-        g.add((iri, SCHEMA.startDate, Literal(event_start, datatype=XSD.dateTime)))
-    if event_end:
-        g.add((iri, SCHEMA.endDate, Literal(event_end, datatype=XSD.dateTime)))
-    if event_location:
-        g.add((iri, SCHEMA.location, Literal(event_location)))
-    if permalink:
-        g.add((iri, PH.permalink, Literal(permalink, datatype=XSD.anyURI)))
-    if provider_id:
-        g.add((iri, PH.providerMessageId, Literal(provider_id)))
-    if derived_from:
-        g.add((iri, PROV.wasDerivedFrom, URIRef(derived_from)))
+    def edit(g: rdflib.Graph) -> None:
+        if (iri, RDF.type, spec["cls"]) in g:
+            return                    # já gravado (a resposta da gravação se perdeu)
+        g.add((iri, RDF.type, spec["cls"]))
+        g.add((iri, DCTERMS.date, Literal(now.isoformat(), datatype=XSD.dateTime)))
+        g.add((iri, PH.isPosted, Literal(bool(is_posted))))
+        g.add((iri, PH.managedByApp, Literal(True)))
+        if title:
+            g.add((iri, DCTERMS.title, Literal(title)))
+        if text:
+            g.add((iri, spec["text_prop"], Literal(text)))
+        if event_start:
+            g.add((iri, SCHEMA.startDate, Literal(event_start, datatype=XSD.dateTime)))
+        if event_end:
+            g.add((iri, SCHEMA.endDate, Literal(event_end, datatype=XSD.dateTime)))
+        if event_location:
+            g.add((iri, SCHEMA.location, Literal(event_location)))
+        if permalink:
+            g.add((iri, PH.permalink, Literal(permalink, datatype=XSD.anyURI)))
+        if provider_id:
+            g.add((iri, PH.providerMessageId, Literal(provider_id)))
+        if derived_from:
+            g.add((iri, PROV.wasDerivedFrom, URIRef(derived_from)))
 
-    is_video = spec["images"] == "video"
-    media_cls = PH.AnnouncementVideo if is_video else PH.AnnouncementImage
-    suffix = "vid" if is_video else "img"
-    imgs = []
-    for i, url in enumerate(list(image_urls)[: spec["max_images"]], start=1):
-        img = URIRef(PH[f"{spec['prefix']}-{slug}-{suffix}{i}"])
-        g.add((img, RDF.type, media_cls))
-        g.add((img, SCHEMA.contentUrl, URIRef(url)))
-        if image_meta and i - 1 < len(image_meta):
-            size, mime = image_meta[i - 1]
-            if size:
-                g.add((img, SCHEMA.contentSize, Literal(int(size))))
-            if mime:
-                g.add((img, SCHEMA.encodingFormat, Literal(mime)))
-        # Texto alternativo (acessibilidade): Warning se faltar; no Mastodon,
-        # Violation (ursal.zone exige) — ver shapes.ttl.
-        if image_alts and i - 1 < len(image_alts) and (image_alts[i - 1] or "").strip():
-            g.add((img, SCHEMA.description, Literal(image_alts[i - 1].strip())))
-        imgs.append(img)
-    if imgs:
-        if is_video:                      # Reel: UM vídeo em schema:video
-            g.add((iri, SCHEMA.video, imgs[0]))
-        elif spec["images"] == "list":    # ordem importa → lista RDF
-            head = BNode()
-            Collection(g, head, imgs)
-            g.add((iri, SCHEMA.image, head))
-        elif spec["images"] == "single":  # WhatsApp: um nó direto
-            g.add((iri, SCHEMA.image, imgs[0]))
-        else:                             # conjunto sem ordem
-            for img in imgs:
-                g.add((iri, SCHEMA.image, img))
+        is_video = spec["images"] == "video"
+        media_cls = PH.AnnouncementVideo if is_video else PH.AnnouncementImage
+        suffix = "vid" if is_video else "img"
+        imgs = []
+        for i, url in enumerate(list(image_urls)[: spec["max_images"]], start=1):
+            img = URIRef(PH[f"{spec['prefix']}-{slug}-{suffix}{i}"])
+            g.add((img, RDF.type, media_cls))
+            g.add((img, SCHEMA.contentUrl, URIRef(url)))
+            if image_meta and i - 1 < len(image_meta):
+                size, mime = image_meta[i - 1]
+                if size:
+                    g.add((img, SCHEMA.contentSize, Literal(int(size))))
+                if mime:
+                    g.add((img, SCHEMA.encodingFormat, Literal(mime)))
+            # Texto alternativo (acessibilidade): Warning se faltar; no Mastodon,
+            # Violation (ursal.zone exige) — ver shapes.ttl.
+            if image_alts and i - 1 < len(image_alts) and (image_alts[i - 1] or "").strip():
+                g.add((img, SCHEMA.description, Literal(image_alts[i - 1].strip())))
+            imgs.append(img)
+        if imgs:
+            if is_video:                      # Reel: UM vídeo em schema:video
+                g.add((iri, SCHEMA.video, imgs[0]))
+            elif spec["images"] == "list":    # ordem importa → lista RDF
+                head = BNode()
+                Collection(g, head, imgs)
+                g.add((iri, SCHEMA.image, head))
+            elif spec["images"] == "single":  # WhatsApp: um nó direto
+                g.add((iri, SCHEMA.image, imgs[0]))
+            else:                             # conjunto sem ordem
+                for img in imgs:
+                    g.add((iri, SCHEMA.image, img))
 
-    out = g.serialize(format="turtle")
-    storage.write_ttl(out)
-    return out
+    return update(edit)
+
+
+def channel_iri(channel: str, slug: str) -> URIRef:
+    return URIRef(PH[f"{CHANNELS[channel]['prefix']}-{slug}"])
 
 
 def add_universal_post(
@@ -346,40 +366,45 @@ def add_universal_post(
     """Grava a MATRIZ do cross-post (ph:UniversalPost): blocos de texto em
     escada (lista RDF) + imagens originais em ordem. Os anúncios derivados
     apontam de volta com prov:wasDerivedFrom. Devolve (iri, turtle)."""
-    g = load_dataset()
     iri = URIRef(PH[f"up-{slug}"])
-    g.add((iri, RDF.type, PH.UniversalPost))
-    g.add((iri, DCTERMS.date, Literal((when or datetime.now(timezone.utc)).isoformat(),
-                                      datatype=XSD.dateTime)))
-    if title:
-        g.add((iri, DCTERMS.title, Literal(title)))
+    now = when or datetime.now(timezone.utc)
 
-    head = BNode()
-    Collection(g, head, [Literal(b) for b in blocks])
-    g.add((iri, PH.textBlocks, head))
+    def edit(g: rdflib.Graph) -> None:
+        if (iri, RDF.type, PH.UniversalPost) in g:
+            return                    # já gravado (a resposta da gravação se perdeu)
+        g.add((iri, RDF.type, PH.UniversalPost))
+        g.add((iri, DCTERMS.date, Literal(now.isoformat(), datatype=XSD.dateTime)))
+        if title:
+            g.add((iri, DCTERMS.title, Literal(title)))
 
-    imgs = []
-    for i, url in enumerate(list(image_urls)[:20], start=1):
-        img = URIRef(PH[f"up-{slug}-img{i}"])
-        g.add((img, RDF.type, PH.AnnouncementImage))
-        g.add((img, SCHEMA.contentUrl, URIRef(url)))
-        if image_meta and i - 1 < len(image_meta):
-            size, mime = image_meta[i - 1]
-            if size:
-                g.add((img, SCHEMA.contentSize, Literal(int(size))))
-            if mime:
-                g.add((img, SCHEMA.encodingFormat, Literal(mime)))
-        if image_alts and i - 1 < len(image_alts) and (image_alts[i - 1] or "").strip():
-            g.add((img, SCHEMA.description, Literal(image_alts[i - 1].strip())))
-        imgs.append(img)
-    if imgs:
-        ihead = BNode()
-        Collection(g, ihead, imgs)
-        g.add((iri, SCHEMA.image, ihead))
+        head = BNode()
+        Collection(g, head, [Literal(b) for b in blocks])
+        g.add((iri, PH.textBlocks, head))
 
-    out = g.serialize(format="turtle")
-    storage.write_ttl(out)
-    return str(iri), out
+        imgs = []
+        for i, url in enumerate(list(image_urls)[:20], start=1):
+            img = URIRef(PH[f"up-{slug}-img{i}"])
+            g.add((img, RDF.type, PH.AnnouncementImage))
+            g.add((img, SCHEMA.contentUrl, URIRef(url)))
+            if image_meta and i - 1 < len(image_meta):
+                size, mime = image_meta[i - 1]
+                if size:
+                    g.add((img, SCHEMA.contentSize, Literal(int(size))))
+                if mime:
+                    g.add((img, SCHEMA.encodingFormat, Literal(mime)))
+            if image_alts and i - 1 < len(image_alts) and (image_alts[i - 1] or "").strip():
+                g.add((img, SCHEMA.description, Literal(image_alts[i - 1].strip())))
+            imgs.append(img)
+        if imgs:
+            ihead = BNode()
+            Collection(g, ihead, imgs)
+            g.add((iri, SCHEMA.image, ihead))
+
+    return str(iri), update(edit)
+
+
+def is_universal(g: rdflib.Graph, iri: str) -> bool:
+    return (URIRef(iri), RDF.type, PH.UniversalPost) in g
 
 
 def universal_posts(g: rdflib.Graph) -> List[dict]:
