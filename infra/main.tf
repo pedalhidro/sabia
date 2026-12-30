@@ -71,9 +71,10 @@ resource "google_storage_bucket" "anuncios" {
 # Public read for everything in the bucket. Note: this makes data_manual.ttl
 # world-readable too (it's just announcement text). If you'd rather keep the
 # TTL private, move it to a separate non-public bucket and point DATA_TTL there.
+# legacyObjectReader = download by name; objectViewer would also LIST the bucket.
 resource "google_storage_bucket_iam_member" "public_read" {
   bucket = google_storage_bucket.anuncios.name
-  role   = "roles/storage.objectViewer"
+  role   = "roles/storage.legacyObjectReader"
   member = "allUsers"
 }
 

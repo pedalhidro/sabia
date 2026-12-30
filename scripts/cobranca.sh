@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Prepara o sabiá pra cobrar em hidroreais. NÃO muda quem pode publicar: isso é o "mode" de
+# app/hidroreais.json (app/README.md, "Quem pode publicar"). Pode rodar de novo à vontade.
+#
+#   scripts/cobranca.sh --dry-run   mostra os comandos, não muda nada
+#   scripts/cobranca.sh preparar    cria o que falta, liga no serviço e confere
+#   scripts/cobranca.sh conferir    só confere
+#
+# Precisa desta versão do sabiá já no ar, e do gcloud logado como dono do projeto. Cria:
+#   - uma conta de serviço só do sabiá. A de hoje é a padrão do projeto, dividida com outros
+#     serviços: todos eles leriam a chave da carteira;
+#   - um bucket PRIVADO pros pedidos (o das imagens é público);
+#   - a carteira do sabiá e as senhas, de quem cuida e do robô, direto no Secret Manager. Nada
+#     disso aparece na tela. A carteira nunca é trocada: a chave é o dinheiro que está nela.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PROJECT="${PROJECT:-pedal-hidrografico}"
+REGION="${REGION:-southamerica-east1}"
+SERVICE="${SERVICE:-ph-composer}"
+BUCKET="${BUCKET:-${PROJECT}-composer}"
+STATE_BUCKET="${STATE_BUCKET:-${BUCKET}-privado}"
+SA_NAME="sabia-run"
+SA="$SA_NAME@$PROJECT.iam.gserviceaccount.com"
+WALLET="sabia-wallet-key"
+ADMIN="sabia-admin-password"
+BOT="sabia-app-password"              # o robô (pedalbot) já lê este
+
+DRY=""
+CMD="preparar"
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY=1 ;;
+    preparar|conferir) CMD="$arg" ;;
+    *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  esac
+done
+[ $# -gt 0 ] || { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+g() { gcloud "$@" --project="$PROJECT" --quiet; }
+# Em --dry-run só mostra (em stderr: a saída dos comandos é calada).
+run() { if [ -n "$DRY" ]; then { printf 'DRY:'; printf ' %q' "$@"; echo; } >&2; else "$@"; fi; }
+die() { echo "ERRO: $*" >&2; exit 1; }
+json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+
+# Dá à conta do sabiá um papel num recurso. Recém-criada, ela leva uns segundos pra existir em
+# todo lugar: insiste.
+allow() {
+  local n said
+  if [ -n "$DRY" ]; then run gcloud "$@" --member="serviceAccount:$SA"; return; fi
+  for n in 1 2 3 4 5 6; do
+    if said="$(g "$@" --member="serviceAccount:$SA" 2>&1 >/dev/null)"; then return 0; fi
+    sleep 5
+  done
+  die "$said"
+}
+
+# Os secrets que o serviço monta hoje, um por linha: VARIÁVEL secret
+mounted() {
+  g run services describe "$SERVICE" --region="$REGION" --format=json | python3 -c '
+import json, sys
+for c in json.load(sys.stdin)["spec"]["template"]["spec"]["containers"]:
+    for e in c.get("env", []):
+        ref = e.get("valueFrom", {}).get("secretKeyRef")
+        if ref: print(e["name"], ref["name"])'
+}
+
+password() { openssl rand -base64 30 | tr '+/' '-_' | tr -d '\n'; }
+
+# Guarda num secret NOVO o que vier pela entrada. "create" falha se ele já existe: nunca troca nada.
+secret() {
+  if g secrets describe "$1" >/dev/null 2>&1; then echo "  $1: já existe"; cat >/dev/null
+  elif [ -n "$DRY" ]; then cat >/dev/null; echo "DRY: criar o secret $1" >&2
+  else g secrets create "$1" --replication-policy=automatic --data-file=- >/dev/null; echo "  $1: criado"; fi
+}
+
+preparar() {
+  local url now s
+  url="$(g run services describe "$SERVICE" --region="$REGION" --format='value(status.url)')"
+  curl -fsS "$url/api/config" | json 'd["access"]["mode"]' >/dev/null 2>&1 \
+    || die "o sabiá que está no ar ainda não sabe cobrar. Publique esta versão antes (com mode \"livre\", nada muda)."
+  now="$(mounted)"
+
+  echo "→ Conta de serviço $SA"
+  if ! g iam service-accounts describe "$SA" >/dev/null 2>&1; then
+    run gcloud iam service-accounts create "$SA_NAME" --project="$PROJECT" --display-name="sabiá (Cloud Run)"
+  fi
+
+  echo "→ Bucket privado gs://$STATE_BUCKET"
+  if ! g storage buckets describe "gs://$STATE_BUCKET" >/dev/null 2>&1; then
+    run gcloud storage buckets create "gs://$STATE_BUCKET" --project="$PROJECT" --location="$REGION" \
+      --uniform-bucket-level-access --public-access-prevention
+  fi
+  # versões antigas por 90 dias: a rede de segurança de um pedido estragado
+  local rule; rule="$(mktemp)"
+  echo '{"rule":[{"action":{"type":"Delete"},"condition":{"daysSinceNoncurrentTime":90}}]}' > "$rule"
+  run gcloud storage buckets update "gs://$STATE_BUCKET" --project="$PROJECT" --versioning --lifecycle-file="$rule"
+  rm -f "$rule"
+  allow storage buckets add-iam-policy-binding "gs://$BUCKET" --role=roles/storage.objectUser
+  allow storage buckets add-iam-policy-binding "gs://$STATE_BUCKET" --role=roles/storage.objectUser
+
+  echo "→ Carteira e senhas"
+  openssl rand -hex 32 | tr -d '\n' | secret "$WALLET"
+  password | secret "$ADMIN"
+  if g secrets describe "$BOT" >/dev/null 2>&1 && ! grep -q '^BOT_PASSWORD ' <<<"$now"; then
+    # a senha antiga era a do site inteiro, e gente a conhece; esta é só do robô
+    if [ -n "$DRY" ]; then echo "DRY: trocar a senha do robô ($BOT)" >&2
+    else password | g secrets versions add "$BOT" --data-file=- >/dev/null; echo "  $BOT: senha nova"; fi
+  else password | secret "$BOT"; fi
+  for s in $(awk '{print $2}' <<<"$now" | sort -u) "$WALLET" "$ADMIN" "$BOT"; do
+    allow secrets add-iam-policy-binding "$s" --role=roles/secretmanager.secretAccessor
+  done
+  # o sabiá renova o próprio token do Instagram toda semana, e guarda o novo
+  allow secrets add-iam-policy-binding ig-access-token --role=roles/secretmanager.secretVersionAdder
+
+  # quem publica o serviço (o deploy automático) precisa poder usar a conta nova
+  for s in $(g run revisions list --service="$SERVICE" --region="$REGION" --limit=50 --format=json \
+             | json '"\n".join({r["metadata"].get("annotations", {}).get("serving.knative.dev/creator", "") for r in d})' \
+             | grep 'gserviceaccount\.com$' || true); do
+    run gcloud iam service-accounts add-iam-policy-binding "$SA" --project="$PROJECT" \
+      --member="serviceAccount:$s" --role=roles/iam.serviceAccountUser >/dev/null
+    echo "  $s pode publicar com ela"
+  done
+
+  echo "→ $SERVICE: conta, bucket e secrets novos"
+  run gcloud run services update "$SERVICE" --project="$PROJECT" --region="$REGION" --quiet \
+    --service-account="$SA" --update-env-vars="STATE_BUCKET=$STATE_BUCKET" \
+    --update-secrets="SABIA_WALLET_KEY=$WALLET:latest,ADMIN_PASSWORD=$ADMIN:latest,BOT_PASSWORD=$BOT:latest"
+}
+
+conferir() {
+  local url api auth who account said
+  url="$(g run services describe "$SERVICE" --region="$REGION" --format='value(status.url)')"
+  api="$(json 'd["api"]' < app/hidroreais.json)"
+  # a senha vai pela entrada do curl, não pela linha de comando (que qualquer processo lê)
+  auth="$(printf 'x:%s' "$(g secrets versions access latest --secret="$ADMIN")" | base64 | tr -d '\n')"
+  said="$(printf 'header = "Authorization: Basic %s"\n' "$auth" | curl -sS -K - "$url/api/orders")"
+  account="$(json 'd.get("account") or ""' <<<"$said")"
+  [ -n "$account" ] || die "o sabiá não abriu os pagamentos: $(json 'd.get("error")' <<<"$said")"
+  echo "✓ conta do sabiá: $account, com $(json 'd["balance"]' <<<"$said") hidroreais"
+
+  who="$(curl -sS "$api/directory" | json "[m.get('name') or 'sem nome' for m in d if m['address'].lower() == '$account'.lower()]" || true)"
+  case "$who" in
+    "[]"|"") echo "✗ ela ainda não está no dimdim ($api): cadastre antes de cobrar" ;;
+    *) echo "✓ está no dimdim: $who" ;;
+  esac
+
+  # o que o job semanal faz. Falhando por permissão logo depois de "preparar", espere um minuto.
+  said="$(curl -sS -X POST "$url/api/token-refresh")"
+  case "$(json 'd.get("ok"), d.get("refreshed")' <<<"$said")" in
+    "True True") echo "✓ renova e guarda o token do Instagram" ;;
+    "True"*) echo "· o token do Instagram foi renovado há pouco; amanhã rode \"$0 conferir\" de novo" ;;
+    *) echo "✗ não renovou o token do Instagram: $said" ;;
+  esac
+
+  said="$(curl -sS "$url/api/config")"
+  echo "· modo no ar: $(json 'd["access"]["mode"]' <<<"$said") $(json 'd["access"]["closed"]' <<<"$said")"
+}
+
+"$CMD"
+[ "$CMD" = conferir ] || { echo; [ -n "$DRY" ] || conferir; cat <<E
+
+Falta, à mão, nesta ordem:
+ 1. Agenda: compartilhe com $SA
+    (permissão "Fazer alterações nos eventos"), senão o canal Agenda para.
+ 2. Robô do Telegram: faça ele ler a senha nova (enquanto o modo é "livre", ele funciona com a velha).
+      gcloud run services update ph-bot-worker --project=$PROJECT --region=$REGION --update-labels=senha=$(date +%s)
+      gcloud run services update ph-bot-webhook --project=$PROJECT --region=$REGION --update-labels=senha=$(date +%s)
+ 3. dimdim: cadastre a conta do sabiá acima (POST /admin/members), se ainda não está lá.
+ 4. Guarde a senha de quem cuida num gerenciador de senhas:
+      gcloud secrets versions access latest --secret=$ADMIN --project=$PROJECT
+ 5. Confira (scripts/cobranca.sh conferir) e só então troque o "mode" de app/hidroreais.json pra "pago".
+E
+}
