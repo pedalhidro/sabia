@@ -1,7 +1,7 @@
 """Quem pode fazer o quê no sabiá.
 
 Ler é livre. TODA rota que muda alguma coisa está em ROUTES, com quem pode usá-la; uma rota que
-não está lá é recusada (test_access.py confere a lista contra a app). O modo mora em
+não está lá é recusada (test_orders.py confere a lista contra a app). O modo mora em
 hidroreais.json:
 
   livre   qualquer pessoa publica e apaga (como o sabiá nasceu)

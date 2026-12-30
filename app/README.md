@@ -48,6 +48,78 @@ apontando pra matriz. A escada é *derivada* da tabela de canais em
 estático) codifica os mesmos degraus — mudou limite de canal, a shape
 acompanha.
 
+## Quem pode publicar
+
+Ler é de todo mundo. Publicar e apagar dependem do `mode` de `app/hidroreais.json`
+(`access.py`):
+
+| `mode` | quem publica | quem apaga |
+| --- | --- | --- |
+| `livre` | qualquer pessoa | qualquer pessoa |
+| `senha` | quem cuida do sabiá e o robô do Telegram | quem cuida apaga tudo; o robô, só o que ele publicou |
+| `pago` | os dois acima, e quem paga em hidroreais | igual, e quem pagou apaga o próprio anúncio até dar os presentes |
+
+Quem cuida entra com a senha `ADMIN_PASSWORD`; o robô (`pedalbot`) manda a `BOT_PASSWORD`.
+Senha com menos de 16 letras não vale. Um `mode` escrito errado, uma senha ou a carteira
+faltando **fecham** a porta, nunca abrem. Trocar o `mode` é um commit: publica sozinho na `main`.
+
+| campo | o que é |
+| --- | --- |
+| `price` | hidroreais por anúncio |
+| `gift_each`, `gift_people` | quanto ganha cada pessoa presenteada, e quantas são |
+| `chain`, `token`, `memos`, `rpc` | a rede da moeda, os dois contratos (o da moeda e o das mensagens) e os servidores por onde ler |
+| `start_block` | desde que bloco procurar pagamentos: o de quando a conta do sabiá passou a valer nesta rede |
+| `app`, `api` | endereços do dimdim |
+
+## Publicar com hidroreais
+
+Um pagamento de `price` pra conta do sabiá vale **um anúncio, uma vez em cada rede**. Com ele no
+ar numa rede social, quem pagou escolhe até `gift_people` pessoas do dimdim, menos a si, e cada
+uma ganha `gift_each` da conta do sabiá.
+
+- **O pagamento é um pagamento comum do dimdim**, com o código do pedido na mensagem
+  (`Anúncio K7F3-9QXM`). O navegador inventa um segredo e o guarda; o código sai dele. Antes de
+  o dinheiro chegar, o servidor não guarda nada. Quem perde o segredo (limpou o navegador sem
+  guardar o link do pedido) perde o pedido: quem cuida pode devolver o dinheiro.
+- **Preço e presente ficam fixados quando o pagamento chega.** Mudar o arquivo não muda pedido pago.
+- **Uma rede recusou?** A vez volta. **Não respondeu?** O sabiá não repete sozinho, porque o
+  anúncio pode ter saído: no Instagram ele mesmo confere, nas outras pergunta a quem publicou.
+- **Devolução:** quem pagou pega o dinheiro de volta enquanto nada saiu; quem cuida, enquanto não
+  houver nada no ar nem presente dado. Pagamento errado ou em dobro também volta.
+- **Os presentes abrem com o anúncio no ar** (Agenda e e-mail sozinhos não contam). Depois do
+  primeiro, só quem cuida apaga o anúncio. O dimdim manda até 20 transferências por dia de cada conta.
+- **O que ele não resolve:** alguém pode convidar a si mesmo com um segundo telefone e se
+  presentear. São pessoas, não contas: isso se resolve conversando.
+
+Mora em `orders.py` (o pedido), `coin.py` (a moeda e o dimdim) e `state.py` (o bucket privado).
+Os pedidos ficam em `orders/<rede>/<pagamento>`, os pagamentos vistos em `payments/<rede>/<conta>`,
+quem publicou cada anúncio em `authors/…`.
+
+### Ligar a cobrança
+
+1. Publique esta versão com `mode` `"livre"`: nada muda pra ninguém.
+2. `scripts/cobranca.sh --dry-run` mostra o que vai fazer; `scripts/cobranca.sh preparar` faz:
+   conta de serviço própria, bucket privado, carteira e senhas no Secret Manager. Siga o que ele
+   pedir no fim (Agenda, robô, dimdim, guardar a senha).
+3. Se os hidroreais vão mudar de rede, faça isso **antes**, com a conta do sabiá na lista de quem
+   muda (nome "sabiá"), e troque `chain`, `token`, `memos`, `rpc` e `start_block` juntos. Um
+   pedido vale só na rede em que foi pago.
+4. `scripts/cobranca.sh conferir` sem nenhum ✗.
+5. Troque o `mode` pra `"pago"`.
+
+Pra parar às pressas: `mode` `"senha"`. Para tudo o que é de quem pagou, inclusive presentes, e
+volta de onde estava com `"pago"`. **Nunca apague o secret `sabia-wallet-key`**: é o dinheiro que
+está na conta.
+
+### Ensaiar sem gastar
+
+```bash
+cd app && python fakes.py      # moeda, dimdim e redes de mentira em http://127.0.0.1:8080
+```
+
+O começo do `fakes.py` diz como ensaiar cada defeito (rede que recusa ou não responde, dimdim no
+limite, moeda fora do ar).
+
 ## Vindo do amora (🎨 Arte de anúncio)
 
 O último passo da arte de anúncio do amora salva o passeio no Censo e abre
@@ -131,6 +203,12 @@ Após salvar, roda SHACL e mostra violações, se houver.
 | `DATA_TTL` | `definitions/data_manual.ttl` | `gs://<bucket>/data_manual.ttl` |
 | `DRY_RUN` | `true` (default sem bucket) | `false` |
 | `PORT` | `8080` | injetado pelo Cloud Run |
+| `APP_PASSWORD` | — | tranca o site inteiro, leitura também; vazio = site público |
+| `ADMIN_PASSWORD`, `BOT_PASSWORD` | — | senhas de quem cuida e do robô (≥ 16 letras) |
+| `SABIA_WALLET_KEY` | — | chave da conta do sabiá no dimdim (64 hex) |
+| `STATE_BUCKET` | — | bucket **privado** dos pedidos; nunca o das imagens |
+| `STATE_DIR` | pasta, pra testar sem bucket | — |
+| `HIDROREAIS_FILE`, `PUBLIC_URL` | só pra testar | — |
 
 (Os valores também podem vir do `.env` na raiz do repo.)
 
@@ -163,16 +241,14 @@ sobe os tokens do `.env` pro Secret Manager, e faz o deploy:
 
 O que ele faz:
 
-- **Bucket público** (`allUsers:objectViewer`) — o Instagram precisa baixar as
-  imagens por URL pública. O `data_manual.ttl` mora no mesmo bucket (também fica
-  público; é conteúdo de divulgação, não segredo — separe em outro bucket se
-  quiser privado).
+- **Bucket público, sem listagem** (`allUsers:legacyObjectReader`) — o Instagram
+  precisa baixar as imagens por URL pública. O `data_manual.ttl` mora no mesmo
+  bucket (também fica público; é conteúdo de divulgação, não segredo). Os pedidos
+  em hidroreais moram em outro, privado (`scripts/cobranca.sh`).
 - **Filesystem efêmero do Cloud Run** → tanto imagens quanto `.ttl` vão pro GCS
   (`GCS_BUCKET` + `DATA_TTL=gs://…`). Shapes/ontologia ficam embutidos na imagem.
-- **Deploy PROTEGIDO** (`--no-allow-unauthenticated`): o serviço posta/apaga no
-  Instagram de verdade, então NÃO pode ser público. Acesse via
-  `gcloud run services proxy ph-composer --region <REGION>` ou dê `run.invoker`
-  pra sua conta (o script imprime os comandos no fim).
+- **Site público** (`--allow-unauthenticated`): quem publica é o `mode` que diz
+  (acima), não o Cloud Run.
 - `SEED_DATA=1` sobe seu `definitions/data_manual.ttl` local pro bucket uma vez.
 
 ## Conferir os tokens
@@ -230,6 +306,7 @@ Um token pego direto no Graph API Explorer é **curto (~1h)** — não use.
 ```bash
 cd app && python test_post_delete.py   # Instagram: Graph API falsa; não toca na conta real
 cd app && python test_channels.py      # demais canais: APIs falsas (Whapi/Telegram/Mastodon/Reddit/SMTP/Agenda)
+cd app && python test_orders.py        # quem pode publicar, pagamentos, presentes e devoluções, com o mundo do fakes.py
 ```
 
 O `test_channels.py` cobre a forma RDF de cada canal (imagem única no
