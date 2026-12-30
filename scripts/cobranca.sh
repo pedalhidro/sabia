@@ -26,6 +26,9 @@ WALLET="sabia-wallet-key"
 ADMIN="sabia-admin-password"
 BOT="sabia-app-password"              # o robô (pedalbot) já lê este
 
+API="$(python3 -c 'import json; print(json.load(open("app/hidroreais.json"))["api"])')"   # dimdim
+account="0xENDERECO"                  # a conta do sabiá; quem descobre é o conferir
+
 DRY=""
 CMD="preparar"
 for arg in "$@"; do
@@ -129,9 +132,8 @@ preparar() {
 }
 
 conferir() {
-  local url api auth who account said
+  local url auth who said
   url="$(g run services describe "$SERVICE" --region="$REGION" --format='value(status.url)')"
-  api="$(json 'd["api"]' < app/hidroreais.json)"
   # a senha vai pela entrada do curl, não pela linha de comando (que qualquer processo lê)
   auth="$(printf 'x:%s' "$(g secrets versions access latest --secret="$ADMIN")" | base64 | tr -d '\n')"
   said="$(printf 'header = "Authorization: Basic %s"\n' "$auth" | curl -sS -K - "$url/api/orders")"
@@ -139,9 +141,9 @@ conferir() {
   [ -n "$account" ] || die "o sabiá não abriu os pagamentos: $(json 'd.get("error")' <<<"$said")"
   echo "✓ conta do sabiá: $account, com $(json 'd["balance"]' <<<"$said") hidroreais"
 
-  who="$(curl -sS "$api/directory" | json "[m.get('name') or '' for m in d if m['address'].lower() == '$account'.lower()]" || true)"
+  who="$(curl -sS "$API/directory" | json "[m.get('name') or '' for m in d if m['address'].lower() == '$account'.lower()]" || true)"
   case "$who" in
-    "[]"|"") echo "✗ ela ainda não está no dimdim ($api): cadastre antes de cobrar" ;;
+    "[]"|"") echo "✗ ela ainda não está no dimdim ($API): cadastre antes de cobrar" ;;
     "['']") echo "✗ está no dimdim, mas sem nome: quem for pagar vê só o endereço (app/README.md, \"Ligar a cobrança\")" ;;
     *) echo "✓ está no dimdim: $who" ;;
   esac
@@ -167,7 +169,9 @@ Falta, à mão, nesta ordem:
  2. Robô do Telegram: faça ele ler a senha nova (enquanto o modo é "livre", ele funciona com a velha).
       gcloud run services update ph-bot-worker --project=$PROJECT --region=$REGION --update-labels=senha=$(date +%s)
       gcloud run services update ph-bot-webhook --project=$PROJECT --region=$REGION --update-labels=senha=$(date +%s)
- 3. dimdim: cadastre a conta do sabiá acima (POST /admin/members), se ainda não está lá.
+ 3. dimdim: cadastre a conta do sabiá, se o ✗ acima diz que ela não está lá.
+      curl -X POST $API/admin/members -H 'content-type: application/json' -d '{"address":"$account"}' \\
+        -H "Authorization: Bearer \$(gcloud secrets versions access latest --secret=admin-token --project=$PROJECT)"
  4. Guarde a senha de quem cuida num gerenciador de senhas:
       gcloud secrets versions access latest --secret=$ADMIN --project=$PROJECT
  5. Confira (scripts/cobranca.sh conferir) e só então troque o "mode" de app/hidroreais.json pra "pago".
