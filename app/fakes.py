@@ -10,8 +10,9 @@ Pagar abre um dimdim de mentira; o anúncio "publicado" não sai daqui. A senha 
 
     curl -d net=telegram -d how=timeout_after http://127.0.0.1:8080/__fake
         net: instagram, telegram, whapi, calendar · how: ok, refuse, timeout_before, timeout_after,
-        500_after, gone (só ao apagar)
-    curl -d relay=limit …   (o dimdim recusa os envios; também timeout_before, timeout_after, ok)
+        500_after, refuse_after (Instagram: diz que recusou, e publicou), gone (só ao apagar)
+    curl -d relay=limit …   (o dimdim recusa os envios; também busy, timeout_before, timeout_after,
+        error_after, ok)
     curl -d down=1 …        (a rede da moeda some; dimdim_down=1, o dimdim)
     curl -d mode=senha …    (livre, senha, pago) · curl -d slow=5 … (segundos por publicação)
 """
@@ -33,7 +34,7 @@ from pathlib import Path
 APP = Path(__file__).resolve().parent
 TMP = Path(tempfile.mkdtemp(prefix="sabia-fakes-"))
 RULES = json.loads((APP / "hidroreais.json").read_text(encoding="utf-8"))
-RULES.update(mode="pago", start_block=1, rpc=["https://no.example"], app="https://dimdim.example",
+RULES.update(mode="pago", start_block=1, rpc=["https://no.example", "https://outro.example"], app="https://dimdim.example",
              api="https://api.example")
 (TMP / "hidroreais.json").write_text(json.dumps(RULES), encoding="utf-8")
 KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"   # chave pública de teste
@@ -82,12 +83,13 @@ class World:
             *({"address": coin.checksum(a), "name": n, "wallets": []}
               for a, n in ((BIA, "Bia"), (CAU, "Cau"), (DEO, "Deo"), (EVA, "Eva"), (FIA, "Bia "), (GIL, None)))]
         self.down = self.dimdim_down = False
-        self.relay = "ok"             # ok | limit | timeout_before | timeout_after
+        self.relay = "ok"             # ok | limit | busy | timeout_before | timeout_after | error_after
         self.relayed: list = []
         self.asked = self.looks = 0
         self.wrong_token = False
         self.about: dict = {}         # o que o dimdim diz de si além da rede certa
         self.hidden = 0               # blocos mais novos que o nó anuncia mas ainda não mostra
+        self.quirk: dict = {}         # nó → o que ele faz com os registros antes de responder
         self.count = itertools.count(1)
 
     def pay(self, who, amount="50", text="", to=SABIA, memo_by=None, memo_to=None, memo_at=None, bury=5):
@@ -126,7 +128,10 @@ class World:
             self.looks += 1
             if self.down:
                 raise coin.Trouble("não respondeu")
-            return {"result": self._rpc(body["method"], body["params"])}
+            result = self._rpc(body["method"], body["params"])
+            if body["method"] == "eth_getLogs" and url in self.quirk:
+                result = self.quirk[url](result)
+            return {"result": result}
 
     def _rpc(self, method, params):
         if method == "eth_blockNumber":
@@ -135,6 +140,7 @@ class World:
             return self.receipts.get(params[0])
         if method == "eth_getLogs":
             f = params[0]
+            assert int(f["toBlock"], 16) - int(f["fromBlock"], 16) < 10_000, "o nó reserva não lê tudo isso"
             a, b = int(f["fromBlock"], 16), min(int(f["toBlock"], 16), self.head - self.hidden)
             return [e for e in self.logs if a <= int(e["blockNumber"], 16) <= b
                     and e["topics"][2] == f["topics"][2]]
@@ -157,8 +163,8 @@ class World:
         self.asked += 1
         if self.relay == "timeout_before":
             raise coin.Trouble("não respondeu")
-        if self.relay == "limit":
-            return {"error": "daily limit reached"}
+        if self.relay in ("limit", "busy"):
+            return {"error": "daily limit reached" if self.relay == "limit" else "Request exceeds defined limit."}
         nonce, seal = bytes.fromhex(r["nonce"][2:]), bytes.fromhex(r["signature"][2:])
         kind = (b"TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,"
                 b"uint256 validBefore,bytes32 nonce)")
@@ -178,7 +184,7 @@ class World:
         self.relayed.append((b, value))
         if self.relay == "timeout_after":
             raise coin.Trouble("não respondeu")
-        return {"hash": "0x" + nonce.hex()}
+        return {"error": "timed out"} if self.relay == "error_after" else {"hash": "0x" + nonce.hex()}
 
 
 world = World()
@@ -202,7 +208,10 @@ class _Resp(io.BytesIO):
 NET = {"telegram": "ok", "instagram": "ok", "whapi": "ok", "calendar": "ok"}
 OUT: list[str] = []                   # o que foi mesmo ao ar
 CONTAINERS: dict[str, str] = {}
-MEDIA: dict[str, str] = {}
+MADE: dict[str, dict] = {}            # container → o que se pediu nele
+MEDIA: dict[str, dict] = {}           # post → {timestamp, caption, media_product_type}
+CHAT: dict[int, str] = {}             # o canal do Telegram: mensagem → texto
+IG = {"stuck": "", "late": 0, "issue": "", "blind": False, "lost_access": False, "captions": True}   # manias do Instagram
 net_lock = threading.Lock()
 slow = {"telegram": 0.0}
 real_sleep = time.sleep
@@ -235,48 +244,87 @@ def fake_urlopen(req, *a, **kw):
         return answer(done)
 
     if "api.telegram.org" in url:
+        sent = urllib.parse.parse_qs((req.data or b"").decode())
         if "deleteMessage" in url:
             if NET["telegram"] == "refuse":
                 raise fail(400, {"ok": False, "description": "no rights"})
-            if NET["telegram"] == "gone":
+            ids = json.loads(sent["message_ids"][0]) if "deleteMessages" in url else [int(sent["message_id"][0])]
+            if NET["telegram"] == "gone" or ("deleteMessages" not in url and ids[0] not in CHAT):
                 raise fail(400, {"ok": False, "description": "Bad Request: message to delete not found"})
+            for i in ids:
+                CHAT.pop(i, None)
             OUT.append("apagado:telegram")
             return answer({"ok": True, "result": True})
-        return live("telegram", "telegram:" + body, lambda: {"ok": True, "result": {"message_id": 40 + len(OUT)}},
-                    {"ok": False, "description": "chat not found"})
+        texts = ([m.get("caption", "") for m in json.loads(sent["media"][0])] if "sendMediaGroup" in url
+                 else [sent.get("text", sent.get("caption", [""]))[0]])
+
+        def posted():
+            new = [{"message_id": 40 + len(OUT) * 10 + i} for i in range(len(texts))]
+            CHAT.update({m["message_id"]: text for m, text in zip(new, texts)})
+            return {"ok": True, "result": new if "sendMediaGroup" in url else new[0]}
+        return live("telegram", "telegram:" + body, posted, {"ok": False, "description": "chat not found"})
     if "whapi" in url:
         return live("whapi", "whapi:" + body, lambda: {"sent": True, "message": {"id": "w1"}}, {"error": "x"})
     if "googleapis.com/calendar" in url:
+        if method == "DELETE":
+            if NET["calendar"] in ("refuse", "gone"):    # 404 = você não vê a agenda; 410 = já apagado
+                raise fail(404 if NET["calendar"] == "refuse" else 410, {"error": "x"})
+            return answer({})
         return live("calendar", "calendar:" + body, lambda: {"id": "ev1", "htmlLink": "https://cal.example/ev1"}, {"error": "x"})
     if "refresh_access_token" in url:
         return answer({"access_token": "IGnovo", "expires_in": 5184000})
     if "debug_token" in url:
         return answer({"data": {"is_valid": True}})
     node = url.split("/v21.0/", 1)[1].partition("?")[0]
+    missing = {"error": {"message": "Unsupported request. Object does not exist, cannot be loaded due to missing "
+                                    "permissions", "code": 100, "error_subcode": 33}}
     if node == "me/media" and method == "POST":
         cid = f"C{len(CONTAINERS) + 1}"
         if "conta_ruim" in body:
             raise fail(400, {"error": {"message": "Invalid user id", "code": 110}})
         CONTAINERS[cid] = "FINISHED"
+        MADE[cid] = {k: v[0] for k, v in urllib.parse.parse_qs((req.data or b"").decode()).items()}
         return answer({"id": cid})
     if node == "me/media_publish":
         cid = re.search(r"creation_id=(\w+)", body).group(1)
 
         def ok():
-            CONTAINERS[cid] = "PUBLISHED"
-            MEDIA[f"M{len(MEDIA) + 1}"] = time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime())
-            return {"id": f"M{len(MEDIA)}"}
+            CONTAINERS[cid] = IG["stuck"] or "PUBLISHED"
+            MEDIA[f"M{len(MEDIA) + 1}"] = {
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime()),
+                "caption": MADE[cid].get("caption", "").replace("\n", "\r\n"),    # ele devolve assim
+                "media_product_type": "REELS" if MADE[cid].get("media_type") == "REELS" else "FEED"}
+            if NET["instagram"] == "refuse_after":
+                raise fail(400, {"error": {"message": "Application request limit reached", "code": 4,
+                                           "error_subcode": 2207051}})
+            return {"id": f"M{len(MEDIA)}", **({"config_issue": IG["issue"]} if IG["issue"] else {})}
         return live("instagram", "instagram:" + cid, ok, {"error": {"message": "nope", "code": 9004}})
     if node == "me/media":
-        return answer({"data": [{"id": m, "timestamp": t, "permalink": f"https://www.instagram.com/p/{m}/"}
-                                for m, t in reversed(MEDIA.items())]})
+        if IG["blind"]:
+            return answer({"data": []})
+        hide = () if IG["captions"] else ("caption",)
+        limit = int(urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("limit", ["25"])[0])
+        return answer({"data": [{"id": m, "permalink": f"https://www.instagram.com/p/{m}/",
+                                 **{k: v for k, v in d.items() if v and k not in hide}}
+                                for m, d in reversed(MEDIA.items()) if "gone" not in d][:limit]})
     if node in CONTAINERS:
+        if IG["late"] and CONTAINERS[node] == "PUBLISHED":
+            IG["late"] -= 1
+            return answer({"status_code": "IN_PROGRESS"})
         return answer({"status_code": CONTAINERS[node]})
     if node in MEDIA:
+        if "gone" in MEDIA[node]:
+            raise fail(400, missing)
         if method == "DELETE":
+            if NET["instagram"] == "timeout_before":
+                raise TimeoutError("timed out")
+            if IG["lost_access"]:
+                raise fail(400, missing)
             OUT.append("apagado:" + node)
+            MEDIA[node]["gone"] = True
             return answer({"success": True})
-        return answer({"permalink": f"https://www.instagram.com/p/{node}/", "like_count": 0, "comments_count": 0})
+        return answer({"id": node, "permalink": f"https://www.instagram.com/p/{node}/",
+                       "like_count": MEDIA[node].get("likes", 0), "comments_count": 0})
     raise AssertionError(f"URL inesperada: {method} {url}")
 
 

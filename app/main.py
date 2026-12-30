@@ -14,6 +14,7 @@ import base64
 import hashlib
 import logging
 import re
+import threading
 import time
 import unicodedata
 import uuid
@@ -40,7 +41,8 @@ from orders import Refused
 
 log = logging.getLogger("composer")
 APP_DIR = Path(__file__).resolve().parent
-app = FastAPI(title="PH Composer — anúncios multi-canal")
+# sem /docs nem /redoc: eles rodam script de fora no endereço do sabiá, onde moram os pedidos de cada um
+app = FastAPI(title="PH Composer — anúncios multi-canal", openapi_url=None)
 
 
 # ── Erros: sempre JSON e sempre 4xx. A Cloudflare troca o corpo de um 5xx pela
@@ -212,8 +214,8 @@ def order_refund(request: Request, payment: str = Form("")) -> JSONResponse:
 
 
 @app.get("/api/orders")
-def order_list(request: Request) -> JSONResponse:
-    """Os pagamentos recentes e o que virou cada um, pra quem cuida do sabiá."""
+def order_list(request: Request, q: str = "") -> JSONResponse:
+    """Os pagamentos recentes e o que virou cada um, pra quem cuida do sabiá. q procura em todos."""
     access.need(request, "keeper")
     if coin.problem():
         raise Refused(f"A cobrança não está configurada: {coin.problem()}.")
@@ -223,7 +225,7 @@ def order_list(request: Request) -> JSONResponse:
     except coin.Closed as exc:         # quem cuida vê a lista mesmo assim: pode precisar devolver
         closed = str(exc)
     return JSONResponse({"account": coin.account(), "balance": coin.text(coin.balance()), "closed": closed,
-                         "payments": orders.listing()}, headers={"Cache-Control": "no-store"})
+                         "payments": orders.listing(q)}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/orders/refund")
@@ -260,16 +262,25 @@ def list_announcements(channel: str) -> JSONResponse:
     return JSONResponse(ttl_store.channel_announcements(ttl_store.load_dataset(), channel))
 
 
+# Os formatos que entram, e a extensão com que são guardados: nunca a do nome que veio no envio.
+EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp",
+       "image/heic": ".heic", "image/avif": ".avif", "video/mp4": ".mp4", "video/quicktime": ".mov",
+       "video/webm": ".webm", "video/3gpp": ".3gp"}
+
+
 @app.get("/api/universal/image")
 def universal_image(iri: str, i: int) -> Response:
     """Bytes da i-ésima imagem de uma matriz universal — o "carregar" da aba
-    reabre as imagens como arquivos locais (e o bucket não precisa de CORS)."""
+    reabre as imagens como arquivos locais (e o bucket não precisa de CORS).
+
+    Só sai como imagem o que é imagem: uma página guardada aqui rodaria no endereço do sabiá, com
+    acesso aos pedidos de quem a abrisse."""
     url = ttl_store.universal_image_url(ttl_store.load_dataset(), iri, i)
     got = storage.read_image(url) if url else None
     if not got:
         return JSONResponse({"error": "Imagem não encontrada."}, status_code=404)
     data, mime = got
-    return Response(data, media_type=mime)
+    return Response(data, media_type=mime if mime in EXT else "application/octet-stream")
 
 
 ALT_PER_DAY = 100            # ~US$1 por dia no pior caso
@@ -326,18 +337,27 @@ def _may_delete(request: Request, iri: str) -> tuple:
     return made.get("order", ""), made.get("channel", "")
 
 
-def _take_down(where: tuple, delete: Callable[[], dict]) -> dict:
-    """Apaga na rede e anota no pedido (se há um) o que ela respondeu."""
+def _take_down(where: tuple, iri: str, delete: Callable[[], dict]) -> dict:
+    """Apaga na rede e anota no pedido (se há um) o que ela respondeu. Se anotar falhar, a pessoa fica
+    sabendo e o registro não sai: apagar de novo é seguro, e um pedido preso em "apagando" não é."""
     try:
         gone = delete()
     except PublishError as exc:
         log.warning("apagar falhou: %s", exc)
         if where[0]:
-            _note(orders.deleted, *where, False)
+            _note(orders.deleted, *where, iri, False)
         raise Refused(str(exc), 422) from exc
     if where[0]:
-        _note(orders.deleted, *where, True)
+        _write_down(where, iri)
     return gone
+
+
+def _write_down(where: tuple, iri: str) -> None:
+    try:
+        orders.deleted(*where, iri, True)
+    except state.Unavailable as exc:
+        log.error("apagado, mas não anotado: %s", exc)
+        raise Refused("Apaguei na rede, mas não consegui anotar. Toque em apagar de novo daqui a pouco.") from exc
 
 
 @app.post("/api/announcements/delete")
@@ -345,22 +365,23 @@ def delete_announcement(request: Request, iri: str = Form(...)) -> JSONResponse:
     """Remove um anúncio de canal ≠ Instagram. Rascunho: só o registro, sempre.
     Publicado: apaga PRIMEIRO no provedor (Telegram/Mastodon/Whapi/Agenda) e só
     então tira o registro — e apenas dentro de 24h da publicação (janela de
-    arrependimento; ver ttl_store.DELETE_WINDOW_HOURS). O Instagram tem fluxo
-    próprio com regras de engajamento (/api/posts/delete)."""
+    arrependimento; ver ttl_store.DELETE_WINDOW_HOURS), menos pra quem cuida do
+    sabiá, que tira do ar a qualquer hora. O Instagram tem fluxo próprio com
+    regras de engajamento (/api/posts/delete)."""
     channel, info = ttl_store.find_announcement(ttl_store.load_dataset(), iri)
     if channel is None:
         raise Refused("Anúncio não encontrado.", 404)
     if info["posted"]:
         if channel not in ttl_store.DELETABLE_CHANNELS:
             raise Refused(f"O canal {channel} não suporta apagar por aqui.", 400)
-        if not ttl_store.announcement_age_ok(info["date"]):
+        if request.state.who != "keeper" and not ttl_store.announcement_age_ok(info["date"]):
             raise Refused(f"Bloqueado: só dá pra apagar anúncio publicado há menos de "
                           f"{ttl_store.DELETE_WINDOW_HOURS}h.", 403, blocked=True)
 
     where = _may_delete(request, iri)
     provider = {"deleted": False, "dry_run": Config.DRY_RUN}
     if info["posted"]:
-        provider = _take_down(where, lambda: channels.delete(channel, info["provider_id"] or ""))
+        provider = _take_down(where, iri, lambda: channels.delete(channel, info["provider_id"] or ""))
     ttl_store.update(lambda g: ttl_store.remove_announcement(g, iri, channel))
     return JSONResponse({"ok": True, "channel": channel, "provider": provider})
 
@@ -390,6 +411,7 @@ def _classified_grid(g, limit: int = 10) -> list:
 
 
 _grid: tuple = (0.0, [])       # (quando, grade): cada montagem são várias idas ao Graph + SHACL
+_building = threading.Lock()   # uma montagem por vez; quem chega no meio leva a grade anterior
 
 
 def _grid_changed() -> None:
@@ -400,8 +422,13 @@ def _grid_changed() -> None:
 @app.get("/api/posts")
 def list_posts() -> JSONResponse:
     global _grid
-    if not _grid[0] or time.monotonic() - _grid[0] > 60:
-        _grid = (time.monotonic(), _classified_grid(ttl_store.load_dataset()))
+    old = lambda: not _grid[0] or time.monotonic() - _grid[0] > 60  # noqa: E731
+    if old() and _building.acquire(blocking=not _grid[0]):
+        try:
+            if old():                 # quem esperou a vez já encontra pronta
+                _grid = (time.monotonic(), _classified_grid(ttl_store.load_dataset()))
+        finally:
+            _building.release()
     return JSONResponse(_grid[1])
 
 
@@ -410,27 +437,29 @@ def delete_post(request: Request, shortcode: str = Form(...)) -> JSONResponse:
     g = ttl_store.load_dataset()
     iri = str(ttl_store.post_iri(shortcode))
 
-    # Re-classify with fresh metrics — deletion is gated by the SHACL rules.
     post = next((p for p in ttl_store.app_posts(g) if p["iri"] == iri), None)
     if post is None:
         raise Refused("Post não encontrado.", 404)
-    m = get_metrics(post["media_id"]) if post["media_id"] else {"likes": 0, "comments": 0, "views": 0}
-    ttl_store.set_metrics(g, iri, m["likes"], m["comments"], m["views"])
-    inferred = ttl_store.classify(g)  # cópia com os tipos derivados (nada persiste)
-
-    if not ttl_store.has_type(inferred, iri, ttl_store.PH.DeletableInstagramPost):
-        raise Refused(f"Bloqueado: engajamento alto demais (curtidas {m['likes']}, "
-                      f"comentários {m['comments']}, views {m['views']}). "
-                      "Só remove com <5 curtidas, <2 comentários e <300 views.",
-                      403, blocked=True, metrics=m)
+    if request.state.who != "keeper":     # quem cuida tira do ar qualquer um, com ou sem curtidas
+        # Re-classify with fresh metrics — deletion is gated by the SHACL rules.
+        m = get_metrics(post["media_id"]) if post["media_id"] else {"likes": 0, "comments": 0, "views": 0}
+        ttl_store.set_metrics(g, iri, m["likes"], m["comments"], m["views"])
+        inferred = ttl_store.classify(g)  # cópia com os tipos derivados (nada persiste)
+        if not ttl_store.has_type(inferred, iri, ttl_store.PH.DeletableInstagramPost):
+            raise Refused(f"Bloqueado: engajamento alto demais (curtidas {m['likes']}, "
+                          f"comentários {m['comments']}, views {m['views']}). "
+                          "Só remove com <5 curtidas, <2 comentários e <300 views.",
+                          403, blocked=True, metrics=m)
+        if post["is_posted"] and not post["media_id"] and not Config.DRY_RUN:
+            raise Refused("Não sei qual é este post no Instagram. Peça a quem cuida do sabiá pra apagar por lá.")
 
     # 1) delete on Instagram (real posts), 2) remove from dataset.
     where = _may_delete(request, iri)
     deleted = {"deleted": False, "dry_run": Config.DRY_RUN}
     if post["media_id"]:
-        deleted = _take_down(where, lambda: delete_media(post["media_id"]))
+        deleted = _take_down(where, iri, lambda: delete_media(post["media_id"]))
     elif where[0]:
-        _note(orders.deleted, *where, True)
+        _write_down(where, iri)
     ttl_store.update(lambda g: ttl_store.remove_post(g, iri))
     _grid_changed()
     return JSONResponse({"ok": True, "instagram": deleted})
@@ -439,7 +468,7 @@ def delete_post(request: Request, shortcode: str = Form(...)) -> JSONResponse:
 def _slugify(text: str) -> str:
     text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
     text = re.sub(r"[^a-zA-Z0-9]+", "-", text).strip("-").lower()
-    return text or "post"
+    return text[:80].strip("-") or "post"     # vira nome de arquivo, e o Cloud Storage tem limite
 
 
 def _parse_handles(raw: str) -> List[str]:
@@ -501,13 +530,48 @@ def _record(request: Request, ticket: orders.Ticket, url: str, iri: str, posted:
     elif request.state.who == "bot":
         _note(orders.remember, iri, {"by": "bot"})
     try:
-        return {"validation": ttl_store.validate(write())}
+        ttl = write()
     except Exception:
         if not posted:
             raise
         log.exception("publicado, mas não registrado: %s", iri)
-        return {"validation": {"ran": False, "conforms": True, "violations": []},
+        return {"validation": UNCHECKED,
                 "warning": "Publicado, mas o registro no sabiá falhou: o anúncio não vai aparecer na lista."}
+    return {"validation": _validated(ttl)}
+
+
+UNCHECKED = {"ran": False, "conforms": True, "violations": []}
+
+
+def _validated(ttl: str) -> dict:
+    """A conferência do que JÁ está gravado: se ela cair, o registro continua valendo."""
+    try:
+        return ttl_store.validate(ttl)
+    except Exception:
+        log.exception("gravado, mas não conferido")
+        return UNCHECKED
+
+
+LOST = {"USER_TAGGING_FAILURE": "Publicado SEM as marcações: o Instagram não as pôs. Marque direto no app, se quiser.",
+        "CAPTION_NOT_ATTACHED": "Publicado SEM a legenda: o Instagram não a pôs. Cole o texto direto no app."}
+
+
+def _lost(pub: dict) -> str:
+    """O aviso, quando o Instagram pôs no ar deixando alguma coisa pra trás (o config_issue dele)."""
+    what = pub.pop("dropped", "")
+    return LOST.get(what, f"Publicado, mas o Instagram avisou que faltou alguma coisa: {what}.") if what else ""
+
+
+def _blobs(files: List[UploadFile], slug: str, uid: str, kind: str = "image") -> List[tuple]:
+    """(nome, bytes, formato) de cada arquivo enviado, só dos formatos que o sabiá conhece."""
+    out = []
+    for i, up in enumerate(files, start=1):
+        mime = up.content_type or ""
+        if mime not in EXT or not mime.startswith(kind):
+            raise Refused(f"O arquivo {i} não é de um formato que eu conheça ({mime or 'sem formato'}). "
+                          + ("Mande JPEG ou PNG." if kind == "image" else "Mande MP4."), 400)
+        out.append((f"{slug}-{uid}-{i}{EXT[mime]}", up.file.read(), mime))
+    return out
 
 
 def _save_all(blobs: List[tuple], request: Request) -> List[str]:
@@ -577,8 +641,7 @@ def api_publish(
     # 1) Publish to Instagram (skipped & faked if DRY_RUN, or if saving a draft).
     slug = _slugify(caption.splitlines()[0] if caption else "post")
     uid = uuid.uuid4().hex[:8]   # unique per post: keeps filenames from colliding
-    blobs = [(f"{slug}-{uid}-{i}{(Path(up.filename or '').suffix or '.jpg').lower()}",
-              up.file.read(), up.content_type or "image/jpeg") for i, up in enumerate(images, start=1)]
+    blobs = _blobs(images, slug, uid)
     derived_from = _known_universal(derived_from)
     ticket = _ticket(request, "instagram", posted)
     image_urls: List[str] = []
@@ -611,7 +674,8 @@ def api_publish(
             except PublishError as exc:
                 log.warning("publish instagram falhou: %s (tags=%s collab=%s)",
                             exc, try_tags, try_collab)
-                if "code=110" in str(exc) and n + 1 < len(attempts):
+                # num carrossel, uma marcação que ele não aceita pode voltar como 100
+                if re.search(r"code=1[01]0\b", str(exc)) and n + 1 < len(attempts):
                     continue
                 raise
             dropped = [h for h in tags if h not in try_tags] + \
@@ -621,12 +685,15 @@ def api_publish(
                            + " — o Instagram recusou marcar essa(s) conta(s) (grafia errada, "
                              "conta apagada ou que não aceita marcação). Marque direto no app, se quiser.")
                 log.warning("publish instagram: %s", warning)
-            tags, collab = try_tags, try_collab   # o registro reflete o que foi ao ar
+            # o registro reflete o que foi ao ar
+            tags = [] if pub.get("dropped") == "USER_TAGGING_FAILURE" else try_tags
+            collab = try_collab
             return pub
         raise PublishError("O Instagram recusou o post.")
 
     warning = ""
     pub = _go(ticket, send)
+    lost = _lost(pub)
 
     # 2) Record in the dataset TTL.
     # Real posts get their unique IG permalink shortcode. Dry-runs and drafts
@@ -656,7 +723,7 @@ def api_publish(
         "ok": True,
         "iri": iri,
         "instagram": pub,
-        "warning": " ".join(w for w in (warning, done.get("warning", "")) if w),
+        "warning": " ".join(w for w in (warning, lost, done.get("warning", "")) if w),
         "image_urls": image_urls,
         "validation": done["validation"],
     })
@@ -694,8 +761,7 @@ def _record_universal(request: Request, images: List[UploadFile],
 
     slug = _slugify(title or blocks[0].splitlines()[0])
     uid = uuid.uuid4().hex[:8]
-    blobs = [(f"{slug}-{uid}-{i}{(Path(up.filename or '').suffix or '.jpg').lower()}",
-              up.file.read(), up.content_type or "image/jpeg") for i, up in enumerate(images, start=1)]
+    blobs = _blobs(images, slug, uid)
     image_urls = _save_all(blobs, request)
 
     iri, ttl = ttl_store.add_universal_post(
@@ -708,14 +774,13 @@ def _record_universal(request: Request, images: List[UploadFile],
     )
     if request.state.who == "bot":
         _note(orders.remember, iri, {"by": "bot"})
-    check = ttl_store.validate(ttl)
     return JSONResponse({
         "ok": True,
         "channel": "universal",
         "iri": iri,
         "image_urls": image_urls,
         "ladder": ladder,
-        "validation": check,
+        "validation": _validated(ttl),
     })
 
 
@@ -781,19 +846,15 @@ def _publish_channel(request: Request, channel: str, images: List[UploadFile],
     media = ttl_store.media_specs().get(channel, {})
     accepted = media.get("video_formats" if is_video else "image_formats") or []
     max_bytes = media.get("max_video_bytes" if is_video else "max_image_bytes")
-    blobs = []
     slug = _slugify(title or (text.splitlines()[0] if text else channel))
     uid = uuid.uuid4().hex[:8]
-    for i, up in enumerate(images, start=1):
-        data = up.file.read()
-        mime = up.content_type or ("video/mp4" if is_video else "image/jpeg")
+    blobs = _blobs(images, slug, uid, "video" if is_video else "image")
+    for i, (_, data, mime) in enumerate(blobs, start=1):
         if accepted and mime not in accepted:
             return bad(f"Formato {mime} não aceito — o canal aceita: {', '.join(accepted)}.")
         if max_bytes and len(data) > max_bytes:
             return bad(f"Arquivo {i} tem {len(data) / 1048576:.1f} MB — "
                        f"máximo do canal é {max_bytes / 1048576:.0f} MB.")
-        ext = (Path(up.filename or "").suffix or (".mp4" if is_video else ".jpg")).lower()
-        blobs.append((f"{slug}-{uid}-{i}{ext}", data, mime))
 
     # Mesma trava do Instagram: publicar AO VIVO exige confirmação explícita.
     live = posted and not Config.DRY_RUN
@@ -822,6 +883,7 @@ def _publish_channel(request: Request, channel: str, images: List[UploadFile],
                                 location=event_location, before=before)
 
     pub = _go(ticket, send)
+    lost = _lost(pub)
     real = posted and not pub.get("dry_run")
     permalink = pub.get("permalink") or "" if real else ""
     iri = str(ttl_store.channel_iri(channel, f"{slug}-{uid}"))
@@ -845,7 +907,7 @@ def _publish_channel(request: Request, channel: str, images: List[UploadFile],
         "channel": channel,
         "iri": iri,
         "result": pub,
-        "warning": done.get("warning", ""),
+        "warning": " ".join(w for w in (lost, done.get("warning", "")) if w),
         "image_urls": image_urls,
         "validation": done["validation"],
     })

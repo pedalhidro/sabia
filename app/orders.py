@@ -35,7 +35,10 @@ ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"   # base32 de Crockford: sem I, L,
 DEAD = 15 * 60        # uma publicação que não terminou neste tempo morreu no caminho
 RESEND = 150          # segundos antes de mandar de novo um envio que ainda não apareceu na rede
 MAX_POSTS = 2         # publicar, apagar e publicar corrigido, em cada rede
-MAX_TRIES = 8         # tentativas por rede (a recusa da rede não gasta o pagamento, mas tem fim)
+MAX_TRIES = 5         # tentativas por rede: a recusa da rede não gasta o pagamento, mas tem fim
+MAX_REFUNDS = 5       # devoluções que uma pessoa pega sozinha por dia: os envios do dia são de todo mundo
+# As duas juntas também guardam a cota do Instagram (400 imagens por dia, até as que não saem): quem
+# erra de propósito e pega o dinheiro de volta gasta no máximo 5 × 5 × 10.
 NOT_SOCIAL = ("gcal", "email")   # sozinhos não abrem os presentes: não são "o anúncio no ar"
 
 
@@ -84,8 +87,8 @@ def _owner(sha: str) -> str:
 
 # ── do segredo ao pedido ─────────────────────────────────────────────────────────────────────
 def _new(p: dict, owner: str, tag: str) -> dict:
-    """O pedido de um pagamento. Preço e presente ficam fixados aqui: mudar a configuração depois
-    não muda o que já foi pago."""
+    """O pedido de um pagamento. Preço e presente ficam fixados aqui, na primeira vez que a página vê
+    o pagamento: mudar a configuração depois não muda este pedido."""
     return {"owner": owner, "code": tag, "from": p["from"], "value": p["value"], "at": int(time.time()),
             "account": coin.account(), "gift_each": str(coin.units(coin.setting("gift_each"))),
             "gift_people": coin.setting("gift_people"), "channels": {}, "out": []}
@@ -97,22 +100,25 @@ def _coded(tag: str, seen: dict) -> List[Tuple[str, dict]]:
     return sorted(got, key=lambda x: (x[1]["block"], x[0]))
 
 
+def _claim(secret: str, seen: dict) -> Optional[dict]:
+    """Assume o primeiro destes pagamentos que traz o código deste segredo e o preço certo."""
+    sha, tag, price = _sha(secret), code(secret), coin.units(coin.setting("price"))
+    for pid, p in _coded(tag, seen):
+        if int(p["value"]) != price:
+            continue
+        doc = state.change(_order(pid), lambda d: None if d else _new(p, sha, tag))
+        if doc["owner"] == sha and not doc.get("cancelled"):
+            return state.change(_owner(sha), lambda d: None if d else {"payment": pid})
+    return None
+
+
 def find(secret: str) -> Tuple[str, Optional[dict]]:
     """(pagamento, pedido) deste segredo. Se o pagamento acabou de chegar, assume ele. ("", None) =
-    ainda não chegou. Um pedido já aberto não depende da rede da moeda nem do dimdim."""
+    ainda não chegou. Um pedido já aberto não depende da rede da moeda nem do dimdim; e um pagamento
+    que o sabiá já viu, também não: só olha a rede de novo se ele não estiver entre esses."""
     if not valid(secret):
         raise Refused("O pedido guardado neste aparelho está estragado. Comece outro.", 400)
-    sha = _sha(secret)
-    got = state.read(_owner(sha))
-    if got is None:
-        tag, price = code(secret), coin.units(coin.setting("price"))
-        for pid, p in _coded(tag, coin.payments(max_age=3)):
-            if int(p["value"]) != price:
-                continue
-            doc = state.change(_order(pid), lambda d: None if d else _new(p, sha, tag))
-            if doc["owner"] == sha and not doc.get("cancelled"):
-                got = state.change(_owner(sha), lambda d: None if d else {"payment": pid})
-                break
+    got = state.read(_owner(_sha(secret))) or _claim(secret, coin.payments()) or _claim(secret, coin.payments(max_age=3))
     if got is None:
         return "", None
     return got["payment"], state.read(_order(got["payment"]))
@@ -139,6 +145,8 @@ def _st(c: dict) -> str:
         return "free"                 # não chegou no passo sem volta
     if late and st == "sending":
         return "unknown"
+    if late and st == "deleting":
+        return "sent"                 # apagar de novo é seguro
     return st
 
 
@@ -222,9 +230,9 @@ def settle(pid: str, channel: str, went_out: Optional[bool]) -> None:
         raise Refused("Não há dúvida pra resolver nesta rede.")
     url, asked = "", channel not in ("instagram", "reel")
     if not asked:
-        went_out, media = instagram.went_out(c.get("ref", ""), since=c["at"])
-        if went_out is None or (not went_out and time.time() - c["at"] < 60):
-            raise Refused("O Instagram ainda não sabe dizer. Tente de novo em um minuto.", unknown=True)
+        went_out, media = instagram.went_out(c.get("ref", ""))
+        if went_out is None:
+            raise Refused("O Instagram ainda não sabe dizer. Tente de novo em uns minutos.", unknown=True)
         url = media.get("permalink", "")
     if went_out is None:
         raise Refused("Diga se o anúncio saiu ou não nesta rede.", 400)
@@ -261,15 +269,16 @@ def deleting(pid: str, iri: str) -> str:
     return found[0]
 
 
-def deleted(pid: str, channel: str, ok: bool) -> None:
-    """A rede respondeu ao pedido de apagar (também quando foi quem cuida do sabiá que apagou)."""
+def deleted(pid: str, channel: str, iri: str, ok: bool) -> None:
+    """A rede respondeu ao pedido de apagar este anúncio (também quando foi quem cuida do sabiá que
+    apagou). Só muda o pedido se ele ainda é o que está no ar por ele."""
     def change(d):
-        c = d["channels"].get(channel)
-        if not c or c["st"] not in ("sent", "deleting"):
+        c = d and d["channels"].get(channel)     # sem d: um pedido de antes de a moeda mudar de rede
+        if not c or c.get("iri") != iri or c["st"] not in ("sent", "deleting"):
             return None
         c.update(st="deleted" if ok else "sent", at=int(time.time()))
         return d
-    _edit(pid, change)
+    state.change(_order(pid), change)
 
 
 def remember(iri: str, author: dict) -> None:
@@ -297,6 +306,11 @@ def _why_no_gifts(d: dict) -> str:
     return ""
 
 
+def _seen_as(name: str) -> str:
+    """O nome como se lê na tela: sem maiúsculas nem caracteres invisíveis."""
+    return "".join(c for c in unicodedata.normalize("NFKC", name).casefold() if unicodedata.category(c) != "Cf").strip()
+
+
 def people(pid: str) -> List[dict]:
     """Quem pode ganhar: todo mundo do dimdim, menos quem pagou e o próprio sabiá."""
     doc = state.read(_order(pid)) or {}
@@ -306,9 +320,9 @@ def people(pid: str) -> List[dict]:
                       "Ligue a carteira que pagou à sua conta no dimdim e volte aqui.")
     out = {payer["address"], *payer["wallets"], coin.account().lower()}
     got = [m for m in coin.members() if not out & {m["address"], *m["wallets"]}]
-    names = [m["name"].strip().lower() for m in got]
+    names = [_seen_as(m["name"]) for m in got]
     return [{"address": coin.checksum(m["address"]), "name": m["name"], "end": m["address"][-4:],
-             "twin": bool(m["name"]) and names.count(m["name"].strip().lower()) > 1} for m in got]
+             "twin": bool(name) and names.count(name) > 1} for m, name in zip(got, names)]
 
 
 def give(pid: str, to: List[str]) -> None:
@@ -371,11 +385,12 @@ def refund(pid: str, secret: str = "") -> None:
         d["out"] = [{"to": d["from"], "value": d["value"], "at": 0, "hash": "", "done": False}]
         return d
     state.change(_order(pid), change)
-    deliver(pid)
+    deliver(pid, alone=bool(sha))
 
 
-def deliver(pid: str) -> None:
-    """Manda o que este pedido deve e ainda não chegou, e risca o que já chegou."""
+def deliver(pid: str, alone: bool = False) -> None:
+    """Manda o que este pedido deve e ainda não chegou, e risca o que já chegou. alone = quem pagou
+    está pegando o dinheiro de volta sozinho: conta no limite do dia dessa pessoa."""
     doc = state.read(_order(pid)) or {"out": []}
     if doc["out"] and doc["account"] != coin.account():
         raise Refused(OLD_ACCOUNT)
@@ -387,6 +402,11 @@ def deliver(pid: str) -> None:
             if coin.spent(nonce):
                 _slot(pid, i, done=True)
             elif time.time() - slot["at"] > RESEND and _reserve(pid, i, slot["at"]):
+                today = time.strftime("%Y-%m-%d", time.gmtime())
+                if alone and not state.count(f"refunds/{today}/{slot['to'][2:]}", MAX_REFUNDS):
+                    _slot(pid, i, at=0)
+                    raise Refused(f"A devolução está anotada, mas são até {MAX_REFUNDS} por dia pra cada pessoa. "
+                                  "Peça de novo amanhã, ou fale com quem cuida do sabiá.", 429)
                 _slot(pid, i, hash=coin.send(slot["to"], int(slot["value"]), nonce))
         except coin.Trouble as exc:
             if exc.sure:              # recusa clara: não precisa esperar pra tentar de novo
@@ -419,6 +439,11 @@ def _slot(pid: str, i: int, **info) -> None:
 
 
 # ── o que a página vê ────────────────────────────────────────────────────────────────────────
+def _went(slot: dict) -> str:
+    """Em que pé está um envio. waiting = ainda não saiu (o dimdim recusou, ou ninguém pediu)."""
+    return "done" if slot["done"] else "sent" if slot["at"] else "waiting"
+
+
 def view(secret: str) -> dict:
     """O pedido inteiro, do jeito que a página mostra. Nunca traz o segredo de volta."""
     trouble = ""
@@ -441,7 +466,7 @@ def view(secret: str) -> dict:
         return out
     doc = _catch_up(pid, doc)
     sending = [{"address": coin.checksum(s["to"]), "value": coin.text(int(s["value"])), "hash": s["hash"],
-                "st": "done" if s["done"] else "sent" if s["at"] else "waiting"} for s in doc["out"]]
+                "st": _went(s)} for s in doc["out"]]
     states = {ch: _st(c) for ch, c in doc["channels"].items()}
     out["price"] = coin.text(int(doc["value"]))
     out["from"] = coin.checksum(doc["from"])
@@ -465,7 +490,7 @@ def _catch_up(pid: str, doc: dict) -> dict:
         return doc
     try:
         for i, slot in enumerate(doc["out"]):
-            if not slot["done"] and slot["at"] and coin.spent(coin.once(f"{pid}:{i}")):
+            if not slot["done"] and coin.spent(coin.once(f"{pid}:{i}")):
                 _slot(pid, i, done=True)
     except coin.Trouble:
         return doc
@@ -486,25 +511,30 @@ def _extras(pid: str, tag: str, sha: str) -> List[dict]:
         if doc and doc["owner"] != sha:
             continue
         doc = doc and _catch_up(other, doc)
-        slot = doc["out"][0] if doc and doc["out"] else None
         got.append({"payment": other, "value": coin.text(int(p["value"])),
-                    "st": "waiting" if not slot else "done" if slot["done"] else "sent"})
+                    "st": _went(doc["out"][0]) if doc and doc["out"] else "waiting"})
     return got
 
 
-def listing(limit: int = 60) -> List[dict]:
-    """Os pagamentos mais recentes e o que virou cada um, pra quem cuida do sabiá."""
+def listing(q: str = "", limit: int = 60) -> List[dict]:
+    """Os pagamentos mais recentes e o que virou cada um, pra quem cuida do sabiá. q procura em todos:
+    um pedaço do nome, do endereço, da mensagem ou do próprio pagamento.
+
+    returned diz em que pé está a devolução: "" (não foi devolvido), waiting, sent ou done."""
     got = []
     recent = sorted(coin.payments(max_age=3).items(), key=lambda x: (x[1]["block"], x[0]), reverse=True)
     try:
         names = {a: m["name"] for m in coin.members() for a in (m["address"], *m["wallets"])}
     except coin.Trouble:
         names = {}
+    if q:
+        recent = [(pid, p) for pid, p in recent
+                  if _seen_as(q) in _seen_as(f"{pid} {p['from']} {names.get(p['from'], '')} {p['text']}")]
     for pid, p in recent[:limit]:
         doc = state.read(_order(pid))
         got.append({"payment": pid, "from": coin.checksum(p["from"]), "name": names.get(p["from"], ""),
                     "value": coin.text(int(p["value"])), "text": p["text"], "order": bool(doc and doc["owner"]),
-                    "returned": bool(doc and doc.get("cancelled")),
+                    "returned": _went(doc["out"][0]) if doc and doc.get("cancelled") else "",
                     "channels": {ch: _st(c) for ch, c in doc["channels"].items()} if doc else {},
                     "gifts": 0 if not doc or doc.get("cancelled") else len(doc["out"])})
     return got
@@ -516,6 +546,8 @@ def release(pid: str, channel: str) -> None:
         c = d["channels"].get(channel)
         if not c or _st(c) in ("preparing", "sending"):
             raise Refused("Ainda estou trabalhando nesta rede. Espere terminar.")
-        c.update(st="failed", at=int(time.time()), why="", tries=0, posts=min(c["posts"], MAX_POSTS - 1))
+        if _st(c) == "unknown":
+            d["doubt"] = True         # pode estar no ar: publicar de novo dá, pegar o dinheiro de volta não
+        c.update(st="failed", mark="", at=int(time.time()), why="", tries=0, posts=min(c["posts"], MAX_POSTS - 1))
         return d
     _edit(pid, change)

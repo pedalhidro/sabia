@@ -151,10 +151,14 @@ for v in $CHANNEL_PLAIN_VARS; do
   if [ -n "$val" ]; then ENV_VARS="$ENV_VARS,$v=$val"; fi
 done
 # --quiet: sem prompts (rodando fora de um TTY o gcloud travava aqui).
+# Memory: every upload (up to 32 MB) is held in memory before anybody checks who sent it, and 20 at
+# a time fit in 1 GB. The defaults (80 at a time, 512 MB) let anyone take the service down.
 gcloud run deploy "$SERVICE" --source . --region "$REGION" --quiet \
-  --allow-unauthenticated \
+  --allow-unauthenticated --concurrency 20 --memory 1Gi \
   --set-env-vars "$ENV_VARS" \
   --set-secrets "$SECRET_FLAGS"
+# A rollback made in the console pins the traffic to that revision: without this, nothing new goes live.
+gcloud run services update-traffic "$SERVICE" --region "$REGION" --quiet --to-latest
 
 URL="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
 

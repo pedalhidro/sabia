@@ -10,6 +10,7 @@ whole app is testable locally without touching the real account.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import urllib.error
@@ -60,9 +61,9 @@ def _post(path: str, params: dict, final: bool = False) -> dict:
             err = json.loads(raw).get("error", {})
         except Exception:
             err = {"message": raw.decode("utf-8", "replace")[:500]}
-        # 5xx, ou os códigos "erro inesperado, tente de novo" (1, 2, -1): a Meta às vezes
+        # 5xx, ou os códigos "erro inesperado" e "limite de uso" (1, 2, 4, -1): a Meta às vezes
         # responde isso DEPOIS de publicar.
-        vague = exc.code >= 500 or err.get("is_transient") or err.get("code") in (1, 2, -1)
+        vague = exc.code >= 500 or err.get("is_transient") or err.get("code") in (1, 2, 4, -1)
         raise (Unsure if final and vague else PublishError)(
             f"IG API HTTP {exc.code}: {err.get('message')} "
             f"(code={err.get('code')}, subcode={err.get('error_subcode')})"
@@ -146,6 +147,9 @@ def delete_media(media_id: str) -> dict:
         # registro do dataset; senão o post vira um "fantasma" que aparece em /api/posts e é
         # impossível de apagar (o delete falha eternamente na mídia que não existe mais).
         if _is_missing_media(exc.code, err):
+            if _still_live(media_id):
+                raise PublishError("O post continua no ar, mas o token de apagar (IG_MANAGE_TOKEN) não o "
+                                   "enxerga mais. Apague direto no Instagram.")
             return {"deleted": False, "already_gone": True, "dry_run": False}
         # Reporta o erro REAL do IG (a mensagem dele já diz o que é). Só o caso
         # clássico — token expirado, code 190 — ganha a dica acionável.
@@ -154,12 +158,35 @@ def delete_media(media_id: str) -> dict:
         raise PublishError(
             f"IG delete HTTP {exc.code}: {err.get('message')} (code={err.get('code')}){hint}"
         )
+    except (OSError, ValueError) as exc:
+        raise PublishError("O Instagram não respondeu. Tente apagar de novo.") from exc
 
     # 200 não basta: a API responde {"success": true}. QUALQUER outra coisa
     # (sem a chave, "false" string…) = nada foi apagado, o registro FICA.
     if body.get("success") is not True:
         raise PublishError(f"Instagram recusou o DELETE de {media_id}: {body}")
     return {"deleted": True, "dry_run": False}
+
+
+def _still_live(media_id: str) -> bool:
+    """O token de PUBLICAR ainda vê o post? Pro de apagar, "não existe" e "perdi o acesso" são a
+    mesma resposta."""
+    if not Config.IG_ACCESS_TOKEN:
+        return False
+    unknown = "Não consegui conferir se o post ainda está no ar. Tente de novo em instantes."
+    try:
+        _get(media_id, {"fields": "id", "access_token": Config.IG_ACCESS_TOKEN})
+        return True
+    except urllib.error.HTTPError as exc:
+        try:
+            err = json.load(exc).get("error", {})
+        except ValueError:
+            err = {}
+        if _is_missing_media(exc.code, err):
+            return False
+        raise PublishError(unknown) from exc
+    except (OSError, ValueError) as exc:
+        raise PublishError(unknown) from exc
 
 
 def _is_missing_media(http_code: int, err: dict) -> bool:
@@ -187,7 +214,8 @@ def publish(
     collaborators: Optional[List[str]] = None,  # usernames invited to collab
     before: Callable[[str], None] = nothing,    # chamado logo antes do passo sem volta
 ) -> dict:
-    """Publish a post. Returns {"id", "permalink", "dry_run"}."""
+    """Publish a post. Returns {"id", "permalink", "dry_run"} e, se o Instagram publicou deixando
+    alguma coisa pra trás, "dropped" (o config_issue dele)."""
     # The Instagram-Login API needs the NUMERIC id or "me" — never a username.
     # IG_USER_ID is often set to the @handle, so fall back to "me".
     user = Config.IG_USER_ID if str(Config.IG_USER_ID).isdigit() else "me"
@@ -220,8 +248,8 @@ def publish(
         )
     else:
         children = []
-        for url in image_urls:
-            cid = _create_container(user, token, url, is_carousel_item=True)
+        for i, url in enumerate(image_urls):   # num carrossel, a marcação vai numa das fotos: a primeira
+            cid = _create_container(user, token, url, is_carousel_item=True, user_tags=None if i else tags_param)
             _wait_ready(cid, token)  # each child must finish before the carousel
             children.append(cid)
         creation_id = _create_carousel(
@@ -232,47 +260,78 @@ def publish(
     # Containers are processed asynchronously — publishing too early returns
     # 9007 "Media ID is not available". Wait until the container is FINISHED.
     _wait_ready(creation_id, token)
-    return _go_live(user, token, creation_id, before)
+    return _go_live(user, token, creation_id, before, "FEED", caption)
 
 
-def _go_live(user: str, token: str, creation_id: str, before: Callable[[str], None]) -> dict:
-    """O passo sem volta: põe o container no ar. Sem resposta clara, pergunta ao próprio
-    container se ele foi publicado antes de dizer que não sabe."""
-    before(creation_id)
-    since = time.time()
+RECENT = 50        # quantos posts da conta olhar, à procura do nosso
+
+
+def _mark(caption: Optional[str]) -> str:
+    """O que reconhece uma legenda: só letras e números, porque o Instagram a devolve com outras
+    quebras de linha e às vezes sem os @."""
+    return hashlib.sha256("".join(c for c in caption or "" if c.isalnum()).encode()).hexdigest()[:16]
+
+
+def _go_live(user: str, token: str, creation_id: str, before: Callable[[str], None],
+             kind: str, caption: str) -> dict:
+    """O passo sem volta: põe o container no ar. Sem resposta clara, procura o post na conta antes
+    de dizer que não sabe."""
+    ref = f"{creation_id} {int(time.time())} {kind} {_mark(caption)}"
+    before(ref)
     try:
-        media_id = _post(f"{user}/media_publish",
-                         {"creation_id": creation_id, "access_token": token}, final=True).get("id")
+        said = _post(f"{user}/media_publish", {"creation_id": creation_id, "access_token": token}, final=True)
+        media_id = said.get("id")
         if not media_id:
             raise Unsure("O Instagram não disse o id do que publicou.")
     except Unsure:
+        live, post = False, {}
         for wait in (3, 6, 10):
             time.sleep(wait)
-            out, media = went_out(creation_id, since)
-            if out:
-                return {"id": media.get("id", ""), "permalink": media.get("permalink", ""), "dry_run": False}
-        raise
-    return {"id": media_id, "permalink": _get_permalink(user, token, media_id), "dry_run": False}
+            now, post = went_out(ref)
+            live = live or now is True
+            if post:
+                break                     # senão espera mais um pouco: saiu, mas ainda não aparece na conta
+        if not live:
+            raise
+        return {"id": post.get("id", ""), "permalink": post.get("permalink", ""), "dry_run": False}
+    return {"id": media_id, "permalink": _get_permalink(user, token, media_id), "dry_run": False,
+            "dropped": said.get("config_issue") or ""}
 
 
-def went_out(creation_id: str, since: float) -> Tuple[Optional[bool], dict]:
-    """O container foi publicado? (True, mídia) / (False, {}) / (None, {}) = não deu pra saber.
-    A mídia ({id, permalink}) é a mais antiga da conta desde o instante since; pode faltar."""
+def went_out(ref: str) -> Tuple[Optional[bool], dict]:
+    """O que _go_live tentou publicar saiu? (True, post) / (False, {}) / (None, {}) = não dá pra saber.
+    ref é o que ele anotou: container, hora, tipo e marca da legenda. O post é {id, permalink}, e falta
+    se não der pra ter certeza de qual é.
+
+    O estado do container não basta pra dizer NÃO: IN_PROGRESS é "ainda publicando", e a Meta já deixou
+    FINISHED (que vence em EXPIRED) com o post no ar. Só depois de 5 minutos sem nada parecido na conta."""
     token = Config.IG_ACCESS_TOKEN
+    creation_id, since, kind, mark = (ref.split(" ") + ["0", "", ""])[:4]
     if Config.DRY_RUN or not creation_id or not token:
         return None, {}
     try:
         status = _get(creation_id, {"fields": "status_code", "access_token": token}).get("status_code")
     except (OSError, ValueError):
         return None, {}
-    if status != "PUBLISHED":
-        return (False, {}) if status in ("FINISHED", "IN_PROGRESS", "ERROR", "EXPIRED") else (None, {})
+    if status not in ("PUBLISHED", "FINISHED", "EXPIRED", "ERROR"):
+        return None, {}
+    sure = True if status == "PUBLISHED" else None
     try:
-        recent = _get("me/media", {"fields": "id,permalink,timestamp", "limit": 10, "access_token": token})
-        new = [m for m in recent.get("data", []) if _epoch(m.get("timestamp")) >= since - 60]
-        return True, min(new, key=lambda m: _epoch(m.get("timestamp"))) if new else {}
+        recent = _get("me/media", {"fields": "id,caption,media_product_type,permalink,timestamp", "limit": RECENT,
+                                   "access_token": token}).get("data", [])
     except (OSError, ValueError):
-        return True, {}
+        return sure, {}
+    new = [m for m in recent if _epoch(m.get("timestamp")) >= int(since) - 60
+           and (m.get("media_product_type", kind) == "REELS") == (kind == "REELS")]
+    ours = [m for m in new if _mark(m.get("caption")) == mark]
+    if ours:
+        return True, ours[0] if len(ours) == 1 else {}
+    # cedo demais, um post novo sem a legenda à vista, ou uma lista que não chega até lá: pode ser o nosso
+    blind = any("caption" not in m for m in new) or (len(recent) >= RECENT
+                                                     and _epoch(recent[-1].get("timestamp")) > int(since))
+    if blind or time.time() - int(since) < 300:
+        return sure, {}
+    return sure or False, {}
 
 
 def _epoch(timestamp) -> float:
@@ -312,7 +371,7 @@ def publish_reel(video_url: str, caption: str, before: Callable[[str], None] = n
         "access_token": token,
     })["id"]
     _wait_ready(creation_id, token, attempts=60, delay=3.0)
-    return _go_live(user, token, creation_id, before)
+    return _go_live(user, token, creation_id, before, "REELS", caption)
 
 
 def _wait_ready(container_id: str, token: str, attempts: int = 20, delay: float = 2.0) -> None:

@@ -62,7 +62,7 @@ class Config:
     REDDIT_PASSWORD = os.environ.get("REDDIT_PASSWORD", "")
     REDDIT_SUBREDDIT = os.environ.get("REDDIT_SUBREDDIT", "")
 
-    # E-mail — SMTP simples (lista/boletim). EMAIL_TO: vírgulas separam.
+    # E-mail — SMTP simples (lista/boletim). EMAIL_TO: ponto e vírgula separa.
     SMTP_HOST = os.environ.get("SMTP_HOST", "")
     SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
     SMTP_USER = os.environ.get("SMTP_USER", "")
@@ -137,8 +137,9 @@ class Config:
                                           and cls.REDDIT_USERNAME and cls.REDDIT_PASSWORD
                                           and cls.REDDIT_SUBREDDIT),
                        "target": f"r/{cls.REDDIT_SUBREDDIT}" if cls.REDDIT_SUBREDDIT else ""},
+            # os endereços não saem daqui: esta resposta é pública
             "email": {"configured": bool(cls.SMTP_HOST and cls.EMAIL_FROM and cls.EMAIL_TO),
-                      "target": cls.EMAIL_TO},
+                      "target": "a lista do coletivo" if cls.EMAIL_TO else ""},
             "gcal": {"configured": bool(cls.GCAL_CALENDAR_ID),
                      "target": cls.GCAL_CALENDAR_ID},
         }

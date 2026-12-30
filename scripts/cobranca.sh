@@ -76,11 +76,19 @@ for c in json.load(sys.stdin)["spec"]["template"]["spec"]["containers"]:
 
 password() { openssl rand -base64 30 | tr '+/' '-_' | tr -d '\n'; }
 
-# Guarda num secret NOVO o que vier pela entrada. "create" falha se ele já existe: nunca troca nada.
+# Guarda num secret o que vier pela entrada, se ele ainda não tem valor: nunca troca nada. O "create"
+# são duas chamadas; cortado no meio, deixa o secret vazio, e aqui ele é completado.
 secret() {
-  if g secrets describe "$1" >/dev/null 2>&1; then echo "  $1: já existe"; cat >/dev/null
-  elif [ -n "$DRY" ]; then cat >/dev/null; echo "DRY: criar o secret $1" >&2
-  else g secrets create "$1" --replication-policy=automatic --data-file=- >/dev/null; echo "  $1: criado"; fi
+  local has
+  if ! g secrets describe "$1" >/dev/null 2>&1; then
+    if [ -n "$DRY" ]; then cat >/dev/null; echo "DRY: criar o secret $1" >&2; return; fi
+    g secrets create "$1" --replication-policy=automatic --data-file=- >/dev/null; echo "  $1: criado"; return
+  fi
+  # à parte, pra que não conseguir listar pare tudo, em vez de parecer que está vazio
+  has="$(g secrets versions list "$1" --limit=1 --format='value(name)')"
+  if [ -n "$has" ]; then echo "  $1: já existe"; cat >/dev/null
+  elif [ -n "$DRY" ]; then cat >/dev/null; echo "DRY: completar o secret $1" >&2
+  else g secrets versions add "$1" --data-file=- >/dev/null; echo "  $1: completado"; fi
 }
 
 preparar() {
@@ -135,16 +143,19 @@ preparar() {
   run gcloud run services update "$SERVICE" --project="$PROJECT" --region="$REGION" --quiet \
     --service-account="$SA" --update-env-vars="STATE_BUCKET=$STATE_BUCKET" \
     --update-secrets="SABIA_WALLET_KEY=$WALLET:latest,ADMIN_PASSWORD=$ADMIN:latest,BOT_PASSWORD=$BOT:latest"
+  # uma volta de versão feita no console prende o tráfego nela, e nada novo entra no ar até soltar
+  run gcloud run services update-traffic "$SERVICE" --project="$PROJECT" --region="$REGION" --quiet --to-latest
 }
 
 conferir() {
-  local url auth who said
+  local url auth who said got
   url="$(g run services describe "$SERVICE" --region="$REGION" --format='value(status.url)')"
   # a senha vai pela entrada do curl, não pela linha de comando (que qualquer processo lê)
   auth="$(printf 'x:%s' "$(g secrets versions access latest --secret="$ADMIN")" | base64 | tr -d '\n')"
   said="$(printf 'header = "Authorization: Basic %s"\n' "$auth" | curl -sS -K - "$url/api/orders")"
-  account="$(json 'd.get("account") or ""' <<<"$said")"
-  [ -n "$account" ] || die "o sabiá não abriu os pagamentos: $(json 'd.get("error")' <<<"$said")"
+  got="$(json 'd.get("account") or ""' <<<"$said")"
+  [ -n "$got" ] || { echo "✗ o sabiá não abriu os pagamentos: $(json 'd.get("error")' <<<"$said")"; return 1; }
+  account="$got"
   echo "✓ conta do sabiá: $account, com $(json 'd["balance"]' <<<"$said") hidroreais"
 
   # a moeda, os recados e o dimdim configurados são mesmo os que estão na rede?
@@ -165,6 +176,8 @@ conferir() {
     "True"*) echo "· o token do Instagram foi renovado há pouco; amanhã rode \"$0 conferir\" de novo" ;;
     *) echo "✗ não renovou o token do Instagram: $said" ;;
   esac
+
+  echo "· a Agenda eu não vejo daqui: ela precisa estar compartilhada com $SA"
 
   said="$(curl -sS "$url/api/config")"
   echo "· modo no ar: $(json 'd["access"]["mode"]' <<<"$said") $(json 'd["access"]["closed"]' <<<"$said")"
@@ -194,7 +207,8 @@ PY
 
 if [ "$CMD" = rede ]; then rede "$2" "$3"; exit; fi
 "$CMD"
-[ "$CMD" = conferir ] || { echo; [ -n "$DRY" ] || conferir; cat <<E
+# a lista do que falta sai mesmo que a conferência não passe: o serviço já está com a conta nova
+[ "$CMD" = conferir ] || { echo; [ -n "$DRY" ] || conferir || true; cat <<E
 
 Falta, à mão, nesta ordem:
  1. Agenda: compartilhe com $SA

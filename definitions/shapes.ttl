@@ -448,9 +448,11 @@ ph:InstagramReelShape a sh:NodeShape ;
     sh:targetClass ph:InstagramReel ;
 
     # Espec. de mídia: 9:16 em pé é o formato do Reel (outras proporções são
-    # exibidas com barras); MP4/MOV até 1 GB, de 3 s a 15 min (900 s) pela API.
+    # exibidas com barras); MP4/MOV, de 3 s a 15 min (900 s) pela API. O tamanho é o
+    # que passa pelo sabiá (31 MB): o Cloud Run recusa envio de mais de 32 MB. A API
+    # aceita até 300 MB.
     ph:recommendedAspectRatio 0.5625 ;
-    ph:maxVideoBytes 1073741824 ;
+    ph:maxVideoBytes 32505856 ;
     ph:acceptedVideoFormat "video/mp4", "video/quicktime" ;
     ph:minVideoSeconds 3 ;
     ph:maxVideoSeconds 900 ;
@@ -491,8 +493,8 @@ ph:InstagramReelShape a sh:NodeShape ;
     sh:property [
         sh:path ( schema:video schema:contentSize ) ;
         sh:severity sh:Warning ;
-        sh:maxInclusive 1073741824 ;
-        sh:message "Vídeo acima de 1 GB — a API do Instagram recusa."@pt ;
+        sh:maxInclusive 314572800 ;
+        sh:message "Vídeo acima de 300 MB — a API do Instagram recusa."@pt ;
     ] .
 
 # ─────────────────────────────────────────────────────────────────────────────

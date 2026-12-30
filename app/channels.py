@@ -108,13 +108,15 @@ def delete(channel: str, provider_id: str) -> dict:
 
 
 def delete_telegram(message_id: str) -> dict:
+    """message_id: um, ou os de um álbum separados por vírgula (cada foto é uma mensagem)."""
     token, chat = Config.TELEGRAM_BOT_TOKEN, Config.TELEGRAM_CHAT_ID
     if not (token and chat):
         raise PublishError(f"Telegram não configurado — defina {REQUIRED_ENV['telegram']}.")
+    method, which = (("deleteMessages", {"message_ids": f"[{message_id}]"}) if "," in message_id
+                     else ("deleteMessage", {"message_id": message_id}))
     try:
-        res, _ = _http_json("POST", f"https://api.telegram.org/bot{token}/deleteMessage",
-                            data=urllib.parse.urlencode(
-                                {"chat_id": chat, "message_id": message_id}).encode())
+        res, _ = _http_json("POST", f"https://api.telegram.org/bot{token}/{method}",
+                            data=urllib.parse.urlencode({"chat_id": chat, **which}).encode())
     except PublishError as exc:
         raise Gone() if "message to delete not found" in str(exc) else exc
     if not res.get("ok"):
@@ -145,16 +147,26 @@ def delete_gcal(event_id: str) -> dict:
     cal = Config.GCAL_CALENDAR_ID
     if not cal:
         raise PublishError(f"Agenda não configurada — defina {REQUIRED_ENV['gcal']}.")
-    _http_json("DELETE",
-               f"https://www.googleapis.com/calendar/v3/calendars/{urllib.parse.quote(cal)}"
-               f"/events/{urllib.parse.quote(event_id)}",
-               headers={"Authorization": f"Bearer {_google_token()}"})
+    try:
+        _http_json("DELETE",
+                   f"https://www.googleapis.com/calendar/v3/calendars/{urllib.parse.quote(cal)}"
+                   f"/events/{urllib.parse.quote(event_id)}",
+                   headers={"Authorization": f"Bearer {_google_token()}"})
+    except Gone as exc:
+        if exc.code == 410:
+            raise
+        # aqui 404 é também "você não vê esta agenda"
+        raise PublishError("A Agenda não achou o evento. Ela está compartilhada com a conta do sabiá?") from exc
     return {"deleted": True, "dry_run": False}
 
 
 # ── HTTP helpers ──────────────────────────────────────────────────────────────
 class Gone(PublishError):
     """O que era pra apagar não existe mais na rede."""
+
+    def __init__(self, message: str = "", code: int = 0):
+        super().__init__(message)
+        self.code = code
 
 
 def _http_json(method: str, url: str, *, headers: Optional[dict] = None,
@@ -174,7 +186,7 @@ def _http_json(method: str, url: str, *, headers: Optional[dict] = None,
             return (json.loads(raw) if raw.strip() else {}), resp.status
     except urllib.error.HTTPError as exc:
         if method == "DELETE" and exc.code in (404, 410):
-            raise Gone(f"{host} HTTP {exc.code}")
+            raise Gone(f"{host} HTTP {exc.code}", exc.code)
         raw = exc.read()
         try:
             err = json.loads(raw)
@@ -248,12 +260,12 @@ def publish_telegram(text: str, image_urls: List[str], before: Callable[[], None
                         data=urllib.parse.urlencode(params).encode(), final=True)
     if not res.get("ok"):
         raise PublishError(f"Telegram recusou: {json.dumps(res, ensure_ascii=False)[:300]}")
-    result = res.get("result")
-    msg = result[0] if isinstance(result, list) else (result or {})
-    mid = msg.get("message_id", "")
+    result = res.get("result") or {}
+    ids = [str(m.get("message_id", "")) for m in (result if isinstance(result, list) else [result])]
+    mid = ids[0]
     # Link público só existe em canal/grupo com @nome.
     permalink = f"https://t.me/{chat.lstrip('@')}/{mid}" if str(chat).startswith("@") and mid else ""
-    return {"id": str(mid), "permalink": permalink, "dry_run": False}
+    return {"id": ",".join(ids), "permalink": permalink, "dry_run": False}
 
 
 # ── Mastodon ──────────────────────────────────────────────────────────────────

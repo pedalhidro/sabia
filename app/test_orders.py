@@ -20,8 +20,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fakes import (ADMIN, ANA, ANA_WALLET, BIA, BOT, CAU, DEO, EVA, FIA, GIL, KEY, NET, OUT, SABIA, STRANGER,
-                   TMP, channels, coin, forget, person, real_sleep, slow, tokens, world)
+from fakes import (ADMIN, ANA, ANA_WALLET, BIA, BOT, CAU, CHAT, CONTAINERS, DEO, EVA, FIA, GIL, IG, KEY, MADE, MEDIA, NET,
+                   OUT, SABIA, STRANGER, TMP, channels, coin, forget, instagram, person, real_sleep, slow, tokens, world)
 
 import access
 import main
@@ -61,13 +61,13 @@ def look(s: str) -> dict:
     return client.get("/api/order", headers={"X-Order": s}).json()
 
 
-def publish(headers=None, channel="telegram", images=0, confirm=True, posted=True, **fields):
+def publish(headers=None, channel="telegram", images=0, confirm=True, posted=True, file=("f.jpg", PNG, "image/jpeg"), **fields):
     if isinstance(headers, str):
         headers = {"X-Order": headers}
     data = {"channel": channel, "text": "Pedal domingo", "is_posted": str(posted).lower(),
             "confirm": str(confirm).lower(), **fields}
     return client.post("/api/publish", data=data, headers=headers or {},
-                       files=[("images", (f"f{i}.jpg", PNG, "image/jpeg")) for i in range(images)])
+                       files=[("images", file) for _ in range(images)])
 
 
 def bought(who=ANA, **kw) -> str:
@@ -107,6 +107,16 @@ def together(n: int, fn) -> list:
 
 def sent_count(text: str) -> int:
     return sum(text in o for o in OUT)
+
+
+def on_air(s: str, channel: str) -> dict:
+    return look(s)["channels"][channel]
+
+
+def age(s: str, seconds: int) -> None:
+    """Como se a tentativa no Instagram tivesse sido há tantos segundos."""
+    box, _, kind, mark = orders.find(s)[1]["channels"]["instagram"]["ref"].split(" ")
+    edit_channel(s, "instagram", ref=f"{box} {int(time.time()) - seconds} {kind} {mark}")
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -210,6 +220,11 @@ world.wrong_token = True
 r = client.get("/api/order", headers={"X-Order": secret()})
 check("moeda que não confere com a rede: não mostra como pagar", r.status_code == 409 and "não confere" in r.text, r.text)
 world.wrong_token = False
+Config.HIDRO["start_block"] = world.head + 1000
+forget()
+r = client.get("/api/order", headers={"X-Order": secret()})
+check("start_block depois do fim da rede: não recebe o que nunca acharia", r.status_code == 409 and "start_block" in r.text, r.text)
+Config.HIDRO["start_block"] = 1
 for about, why in (({"chainId": 1}, "outra rede"), ({"token": STRANGER}, "não é a que o dimdim usa")):
     world.about = about
     forget()
@@ -326,15 +341,84 @@ world.head += 5
 coin._looked = float("-inf")
 check("bloco trocado pela rede: continua sendo um pagamento só", look(s3)["paid"] and look(s3)["extras"] == []
       and len(coin.payments()) == known, look(s3))
+one, two = coin.setting("rpc")
+
+
+def dead(_logs):
+    raise coin.Trouble("não respondeu")
+
+
+def look_again(s: str) -> bool:
+    coin._looked = float("-inf")
+    return look(s)["paid"]
+
+
+for late in (150, 11_000, 60_000):      # blocos entre pagar e voltar: 12 minutos, 15 horas, 3 dias
+    world.quirk = {}
+    forget()
+    s = secret()
+    world.pay(ANA, text=look(s)["message"])
+    world.head += late
+    world.quirk = {one: lambda logs: []}
+    check(f"um nó diz “nada” sem avisar, {late} blocos depois: o outro mostra o pagamento", look_again(s))
+    s = secret()
+    world.quirk = {}
+    world.pay(ANA, text=look(s)["message"])
+    world.head += late
+    world.quirk = {one: lambda logs: [], two: dead}
+    check("…e se o outro está fora do ar, não acha", not look_again(s))
+    world.quirk = {two: dead}
+    check("…mas o bloco não fica como lido: a próxima olhada acha", look_again(s))
+world.quirk = {two: dead}
+forget()
+coin.payments(max_age=0)
+n, coin._looked = world.looks, float("-inf")
+coin.payments(max_age=0)
+check("um nó que travou há pouco não faz ninguém esperar de novo", world.looks == n + 2, world.looks - n)   # o último bloco e os registros
+real_json, wide = coin._json, []
+
+
+def picky(url, body=None, timeout=12):
+    """Um nó que recusa faixas de mais de 2 mil blocos, como muitos."""
+    f = ((body or {}).get("params") or [{}])[0]
+    if (body or {}).get("method") == "eth_getLogs" and int(f["toBlock"], 16) - int(f["fromBlock"], 16) >= 2000:
+        wide.append(1)
+        return {"error": {"code": -32005, "message": "query exceeds max block range"}}
+    return real_json(url, body, timeout)
+
+
+world.quirk, coin._json = {}, picky
+s = secret()
+world.pay(ANA, text=look(s)["message"])
+world.head += 9000
+forget()
+check("nó que só lê faixas pequenas: pergunta em pedaços menores, e acha", look(s)["paid"] and wide)
+coin._json = real_json
+world.quirk = {two: lambda logs: [{**e, "logIndex": hex(int(e["logIndex"], 16) + 7)} for e in logs]}
+forget()
+seen = len(coin.payments())
+s = bought()
+check("dois nós que discordam da posição não inventam um segundo pagamento", len(coin.payments()) == seen + 1
+      and look(s)["extras"] == [], look(s)["extras"])
+world.quirk = {}
+forget()
+
 other = secret()
 unseen = world.pay(ANA, text=look(secret())["message"])
 check("segredo alheio não devolve o pagamento dos outros", post("refund", other, payment=pid3).status_code == 403
       and post("refund", other, payment=unseen).status_code == 403 and look(s3)["paid"])
 check("pagamento inventado: 404", post("refund", other, payment="0" * 64 + "-1").status_code == 404)
-world.down, world.looks, coin._looked = True, 0, float("-inf")
+s = secret()
+world.pay(ANA, text=look(s)["message"])
+coin.payments(max_age=0)                         # outra pessoa olhou, e o pagamento dela apareceu
+world.down, coin._looked = True, float("-inf")
+o = look(s)
+check("pagamento que o sabiá já viu abre o pedido, mesmo com a rede da moeda fora do ar", o["paid"] and o["extras"] == []
+      and publish(s).status_code == 200, o)
+world.down, world.looks, coin._looked, coin._failed = True, 0, float("-inf"), float("-inf")
 got = together(6, lambda i: look(secret()))
 check("rede da moeda fora do ar: avisa, e quem espera não tenta tudo de novo", all(g["trouble"] and not g["paid"] for g in got)
-      and world.looks == 1, world.looks)
+      and world.looks == len(coin.setting("rpc")), world.looks)
 world.down = False
 forget()
 r = client.get("/api/order", headers={"X-Order": "curto"})
@@ -410,13 +494,104 @@ r = publish(s, "instagram", images=1, caption="não saiu")
 NET["instagram"] = "ok"
 check("Instagram: não respondeu e não saiu → não sabe", r.json().get("unknown"), r.text)
 check("cedo demais pra afirmar", post("settle", s, channel="instagram").json().get("unknown"))
-edit_channel(s, "instagram", at=int(time.time()) - 90)
+box = orders.find(s)[1]["channels"]["instagram"]["ref"].split(" ")[0]
+age(s, 3600)
+CONTAINERS[box] = "IN_PROGRESS"
+check("ainda publicando não é “não saiu”, nem uma hora depois", post("settle", s, channel="instagram").json().get("unknown"))
+CONTAINERS[box] = "FINISHED"
+age(s, 290)
+check("em 5 minutos ainda pode aparecer", post("settle", s, channel="instagram").json().get("unknown"))
+age(s, 310)
 r = post("settle", s, channel="instagram", went_out="true")
-check("depois de um minuto vale o que o Instagram diz, não o que a pessoa diz", r.json()["channels"]["instagram"]["st"] == "failed"
+check("depois vale o que o Instagram diz, não o que a pessoa diz", r.json()["channels"]["instagram"]["st"] == "failed"
       and r.json()["refundable"], r.text)
+
+s = bought()
+NET["instagram"] = "timeout_before"
+publish(s, "instagram", images=1, caption="faz tempo")
+NET["instagram"] = "ok"
+CONTAINERS[orders.find(s)[1]["channels"]["instagram"]["ref"].split(" ")[0]] = "EXPIRED"
+age(s, 90 * 86400)
+long_ago, instagram.RECENT = instagram.RECENT, min(3, len(MEDIA))
+check("tantos posts depois que a lista não chega até lá: não sabe", post("settle", s, channel="instagram").json().get("unknown"))
+instagram.RECENT = long_ago
+check("o container venceu e não há nada parecido na conta: não saiu", post("settle", s, channel="instagram").json()
+      ["channels"]["instagram"]["st"] == "failed")
+
+for how, stuck in (("refuse_after", ""), ("refuse_after", "FINISHED"), ("timeout_after", "FINISHED"), ("timeout_after", "EXPIRED")):
+    s = bought()
+    NET["instagram"], IG["stuck"] = how, stuck
+    r = publish(s, "instagram", images=1, caption=f"no ar\nmesmo assim, @alguém: {how} {stuck}")
+    NET["instagram"], IG["stuck"] = "ok", ""
+    check(f"Instagram: {how}, container {stuck or 'PUBLISHED'}, e o post no ar → publicado, com o link certo", r.status_code == 200
+          and on_air(s, "instagram")["url"].endswith(f"/M{len(MEDIA)}/") and not look(s)["refundable"], r.text)
+s = bought()
+CONTAINERS_BEFORE = len(CONTAINERS)
+NET["instagram"], IG["stuck"], IG["blind"] = "timeout_after", "FINISHED", True
+r = publish(s, "instagram", images=1, caption="demora a aparecer")
+check("no ar, mas ainda sem aparecer: não sabe", r.json().get("unknown"), r.text)
+NET["instagram"], IG["stuck"], IG["blind"] = "ok", "", False
+r = post("settle", s, channel="instagram")
+check("…e quando aparece, acha sozinho", r.json()["channels"]["instagram"]["url"].endswith(f"/M{len(MEDIA)}/"), r.text)
+
+s = bought()
+NET["instagram"], IG["late"] = "timeout_after", 2
+r = publish(s, "instagram", images=1, caption="demora a terminar")
+NET["instagram"] = "ok"
+check("ainda publicando nas primeiras olhadas, e no ar na terceira", r.status_code == 200 and IG["late"] == 0
+      and on_air(s, "instagram")["url"].endswith(f"/M{len(MEDIA)}/"), r.text)
+
+a, b = bought(ANA), bought(BIA)
+publish(a, "instagram", images=1, caption="dois iguais")
+NET["instagram"] = "timeout_after"
+publish(b, "instagram", images=1, caption="dois iguais")
+NET["instagram"] = "ok"
+check("dois posts com o mesmo texto: saiu, sem chutar qual é o link", on_air(b, "instagram")["st"] == "sent"
+      and on_air(b, "instagram")["url"] == "" and on_air(a, "instagram")["url"], on_air(b, "instagram"))
+a, b = bought(ANA), bought(BIA)
+publish(a, "instagram", images=1, caption="o da Ana")
+NET["instagram"] = "timeout_after"
+publish(b, "instagram", images=1, caption="o da Bia")
+check("dois posts no mesmo minuto: cada pedido fica com o seu", on_air(a, "instagram")["url"].endswith(f"/M{len(MEDIA) - 1}/")
+      and on_air(b, "instagram")["url"].endswith(f"/M{len(MEDIA)}/"), (on_air(a, "instagram"), on_air(b, "instagram")))
+NET["instagram"] = "ok"
+publish(a, "instagram", images=1, caption="não pode de novo")
+s, film = bought(), ("f.mp4", b"filme", "video/mp4")
+publish(s, "instagram", images=1, caption="mesmo texto")
+NET["instagram"] = "timeout_after"
+publish(s, "reel", images=1, file=film, text="mesmo texto")
+NET["instagram"] = "ok"
+check("foto e Reel com o mesmo texto não se confundem", on_air(s, "instagram")["url"].endswith(f"/M{len(MEDIA) - 1}/")
+      and on_air(s, "reel")["url"].endswith(f"/M{len(MEDIA)}/"), look(s)["channels"])
+IG["captions"] = False
+s = bought()
+NET["instagram"] = "timeout_after"
+r = publish(s, "instagram", images=1, caption="sem ver a legenda")
+check("se o Instagram não mostra as legendas: saiu, sem chutar qual post é", r.status_code == 200 and on_air(s, "instagram")["url"] == "", r.text)
+s = bought()
+IG["stuck"] = "FINISHED"
+publish(s, "instagram", images=1, caption="sem ver a legenda")
+age(s, 3600)
+check("…e nunca diz “não saiu” com um post novo que não sabe de quem é", post("settle", s, channel="instagram").json().get("unknown"))
+NET["instagram"], IG["captions"], IG["stuck"] = "ok", True, ""
+
 s = bought()
 r = publish(s, "instagram", images=1, caption="marcação", tagged="conta_ruim")
 check("conta que o Instagram não resolve: sai sem a marcação, e avisa", r.status_code == 200 and "conta_ruim" in r.json()["warning"], r.text)
+r = publish(bought(), "instagram", images=3, caption="carrossel", tagged="parceira")
+kids = [m for m in MADE.values() if m.get("is_carousel_item")][-3:]
+check("num carrossel, a marcação vai na primeira foto", r.json()["warning"] == "" and ["user_tags" in k for k in kids] == [True, False, False], kids)
+r = publish(bought(), "instagram", images=3, caption="carrossel", tagged="conta_ruim")
+check("…e a que ele não resolve cai, com aviso", r.status_code == 200 and "conta_ruim" in r.json()["warning"], r.text)
+for issue, says in (("USER_TAGGING_FAILURE", "SEM as marcações"), ("CAPTION_NOT_ATTACHED", "SEM a legenda"), ("OUTRA_COISA", "OUTRA_COISA")):
+    IG["issue"] = issue
+    r = publish(bought(), "instagram", images=1, caption=f"faltou {issue}", tagged="parceira")
+    node = ttl_store.load_dataset().cbd(ttl_store.URIRef(r.json()["iri"])).serialize(format="turtle")
+    check(f"publicou deixando algo pra trás ({issue}): avisa, e não registra o que não foi", says in r.json()["warning"]
+          and ("parceira" in node) == (issue != "USER_TAGGING_FAILURE") and "dropped" not in r.text, r.text)
+    r = publish(bought(), "reel", images=1, file=film, text=f"faltou no reel {issue}")
+    check("…no Reel também", says in r.json()["warning"], r.text)
+IG["issue"] = ""
 check("conta com nome torto é recusada antes", publish(bought(), "instagram", images=1, tagged="a<b").status_code == 400)
 
 s = bought()
@@ -461,6 +636,22 @@ try:
     check("e a que tinha morrido não publica um pedido devolvido", False)
 except orders.Refused:
     check("e a que tinha morrido não publica um pedido devolvido", True)
+release = lambda s, ch="telegram": client.post("/api/orders/release", data={"payment": orders.find(s)[0], "channel": ch}, headers=basic(ADMIN))  # noqa: E731
+s = bought()
+NET["telegram"] = "timeout_after"
+publish(s, text="no ar, sem saber")
+NET["telegram"] = "ok"
+check("quem cuida libera uma rede em dúvida: publica de novo, mas o dinheiro não volta sozinho", release(s).status_code == 200
+      and not look(s)["refundable"] and post("refund", s).status_code == 409 and publish(s, text="outra vez").status_code == 200)
+s = bought()
+ticket = orders.Ticket(orders.find(s)[0], "telegram")
+edit_channel(s, "telegram", at=int(time.time()) - orders.DEAD - 1)
+release(s)
+try:
+    ticket.sending()
+    check("a que tinha congelado não publica depois de quem cuida liberar", False)
+except orders.Refused:
+    check("a que tinha congelado não publica depois de quem cuida liberar", True)
 s = bought()
 check("sem dúvida, nada pra resolver", "Não há dúvida" in post("settle", s, channel="telegram", went_out="true").text)
 orders.Ticket(orders.find(s)[0], "telegram").sending()
@@ -469,7 +660,8 @@ check("morreu depois do passo sem volta: não sabe", publish(s).json().get("unkn
 
 s = bought()
 pid = orders.find(s)[0]
-state.change(orders._order(pid), lambda d: {**d, "cancelled": {"by": "keeper"}, "channels": {"telegram": {"st": "sent", "posts": 1, "tries": 1}}})
+state.change(orders._order(pid), lambda d: {**d, "cancelled": {"by": "keeper"}, "channels": {"telegram": {"st": "sent", "posts": 1, "tries": 1}},
+                                            "out": [{"to": ANA, "value": d["value"], "at": 0, "hash": "", "done": True}]})
 for what, act in (("publica", lambda: orders.Ticket(pid, "whatsapp")), ("presenteia", lambda: orders.give(pid, [BIA]))):
     try:
         act()
@@ -530,6 +722,13 @@ who = {p["address"].lower() for p in people}
 check("a lista não tem quem pagou nem o sabiá", ANA not in who and SABIA not in who and len(who) == 6, people)
 check("nomes repetidos vêm marcados, com o fim do endereço", [p["twin"] for p in people] == [True, False, False, False, True, False]
       and people[0]["end"] == BIA[-4:], people)
+for fake in ("C\u200bau", "ca\u00adu", "Ｃａｕ"):
+    world.members.append({"address": coin.checksum(STRANGER), "name": fake, "wallets": []})
+    coin._people = (0.0, [])
+    check(f"…também quando a diferença não se vê ({fake!r})", [p["name"] for p in client.get("/api/order/people", headers={"X-Order": s}).json()
+          if p["twin"]].count(fake) == 1)
+    world.members.pop()
+coin._people = (0.0, [])
 for what, to in (("quem pagou", ANA), ("a carteira de quem pagou", ANA_WALLET), ("o sabiá", SABIA), ("quem não é do dimdim", STRANGER)):
     have = world.coins.get(to, 0)
     check(f"{what} não ganha", post("gifts", s, to=to).status_code == 400 and world.coins.get(to, 0) == have)
@@ -572,6 +771,14 @@ pid = orders.find(s)[0]
 orders._slot(pid, 1, at=int(time.time()) - orders.RESEND - 1)
 post("gifts", s)
 check("depois da espera, manda", len(world.relayed) == n + 1 and look(s)["gifts"]["to"][1]["st"] == "done")
+world.relay = "error_after"
+r = post("gifts", s, to=GIL)
+check("o dimdim diz que deu erro, mas as moedas foram: a página vê sozinha", r.status_code == 409
+      and look(s)["gifts"]["to"][2]["st"] == "done", look(s)["gifts"])
+world.relay = "busy"
+r = post("gifts", s, to=FIA)
+world.relay = "ok"
+check("um engasgo do dimdim não é “amanhã”", r.status_code == 409 and "amanhã" not in r.text and post("gifts", s).status_code == 200, r.text)
 s = bought(STRANGER)
 publish(s)
 check("quem pagou não está no dimdim: explica o que fazer", post("gifts", s, to=BIA).status_code == 409
@@ -628,6 +835,13 @@ check("dimdim no limite do dia: a devolução fica marcada", r.status_code == 40
       and world.coins[DEO] == have and publish(s).status_code == 402, r.text)
 world.relay = "ok"
 check("e pedir de novo devolve", post("refund", s).status_code == 200 and world.coins[DEO] == have + 50 * COIN)
+other = bought(CAU)
+wrong = world.pay(CAU, "7", text=look(other)["message"])
+world.relay = "limit"
+post("refund", other, payment=wrong)
+check("a devolução de um valor errado que o dimdim recusou continua por fazer", look(other)["extras"][0]["st"] == "waiting", look(other)["extras"])
+world.relay = "ok"
+check("…e dá pra pedir de novo", post("refund", other, payment=wrong).status_code == 200 and look(other)["extras"][0]["st"] == "done")
 o = look(s)
 check("pedido devolvido não publica nem presenteia", publish(s).status_code == 402 and o["returned"]["st"] == "done"
       and not o["gifts"]["open"] and post("gifts", s, to=BIA).status_code == 402, o)
@@ -638,25 +852,54 @@ s = bought(DEO)
 publish(s)
 check("depois de sair: não devolve", post("refund", s).status_code == 409 and not look(s)["refundable"])
 both = 0
-for _ in range(12):
-    s = bought(DEO)
+for i in range(12):
+    payer = person(0x5000 + i)
+    s = bought(payer)
     slow["telegram"] = 0.02
-    have, n = world.coins[DEO], len(OUT)
+    have, n = world.coins.get(payer, 0), len(OUT)
     got = together(2, lambda i: (publish(s) if i else post("refund", s)).status_code)
-    both += (world.coins[DEO] > have) and len(OUT) > n
-    if len(OUT) == n and world.coins[DEO] == have:
+    both += (world.coins.get(payer, 0) > have) and len(OUT) > n
+    if len(OUT) == n and world.coins.get(payer, 0) == have:
         both += 100                   # nem um nem outro também é defeito
 slow["telegram"] = 0
 check("publicar e devolver ao mesmo tempo: sempre um dos dois, nunca os dois", both == 0, both)
 s = secret()
 pid = world.pay(EVA, text=look(s)["message"])
-client.get("/api/orders", headers=basic(ADMIN))
+def row(pid: str, q: str = "") -> dict:
+    """A linha deste pagamento na lista de quem cuida."""
+    got = client.get("/api/orders", params={"q": q} if q else {}, headers=basic(ADMIN)).json()["payments"]
+    return next((p for p in got if p["payment"] == pid), {})
+
+
+give_back = lambda pid: client.post("/api/orders/refund", data={"payment": pid}, headers=basic(ADMIN))  # noqa: E731
+check("quem cuida vê o pagamento sem pedido", row(pid)["returned"] == "" and not row(pid)["order"] and row(pid)["name"] == "Eva", row(pid))
 have = world.coins.get(EVA, 0)
-r = client.post("/api/orders/refund", data={"payment": pid}, headers=basic(ADMIN))
+world.relay = "limit"
+r = give_back(pid)
+world.relay = "ok"
+check("o dimdim recusou: a lista não diz que devolveu", r.status_code == 409 and row(pid)["returned"] == "waiting"
+      and world.coins.get(EVA, 0) == have, row(pid))
+r = give_back(pid)
 check("quem cuida devolve um pagamento sem pedido", r.status_code == 200 and world.coins[EVA] == have + 50 * COIN, r.text)
 check("e aí o código não vale mais", not look(s)["paid"])
-rows = {p["payment"]: p for p in client.get("/api/orders", headers=basic(ADMIN)).json()["payments"]}
-check("a lista de quem cuida conta a história", rows[pid]["returned"] and not rows[pid]["order"] and rows[pid]["name"] == "Eva", rows[pid])
+check("a lista de quem cuida conta a história", row(pid)["returned"] == "sent" and not row(pid)["order"], row(pid))
+
+lost = world.pay(FIA, text="esqueci o código")
+for _ in range(60):
+    world.pay(STRANGER, "1")
+coin._looked = float("-inf")
+found = {q: bool(row(lost, q)) for q in ("", "esqueci", "BIA", FIA, lost[-9:], "eva")}
+check("sessenta pagamentos depois ele some da lista, e a busca acha: pela mensagem, pelo nome, pelo endereço",
+      list(found.values()) == [False, True, True, True, True, False], found)
+hog = person(0x7000)
+bills = [bought(hog, amount="50") for _ in range(orders.MAX_REFUNDS + 1)]
+n = len(world.relayed)
+codes = [r.status_code for r in together(len(bills), lambda i: post("refund", bills[i]))]
+left = next(s for s, c in zip(bills, codes) if c != 200)
+check("uma pessoa sozinha não gasta os envios do dia de todo mundo", sorted(codes) == [200] * orders.MAX_REFUNDS + [429]
+      and len(world.relayed) == n + orders.MAX_REFUNDS and look(left)["returned"]["st"] == "waiting", codes)
+check("…e isso não atrapalha os outros, nem quem cuida", post("refund", bought(GIL)).status_code == 200
+      and give_back(orders.find(left)[0]).status_code == 200 and world.coins[hog] == 50 * COIN * len(bills))
 
 print("\n10) apagar")
 s, thief = bought(ANA), bought(BIA)
@@ -682,20 +925,99 @@ NET["telegram"] = "gone"
 check("quem cuida apaga (e o que já sumiu da rede conta como apagado)", erase(basic(ADMIN)).status_code == 200)
 NET["telegram"] = "ok"
 check("e isso fecha os presentes que faltavam", post("gifts", s, to=CAU).status_code == 409 and not look(s)["gifts"]["open"])
-give_back = lambda s: client.post("/api/orders/refund", data={"payment": orders.find(s)[0]}, headers=basic(ADMIN)).status_code  # noqa: E731
-check("com presente dado, nem quem cuida devolve", give_back(s) == 409)
+returns = lambda s: give_back(orders.find(s)[0]).status_code  # noqa: E731
+check("com presente dado, nem quem cuida devolve", returns(s) == 409)
 s = bought(ANA)
 iri = publish(s).json()["iri"]
-check("com o anúncio no ar, nem quem cuida devolve", give_back(s) == 409)
+check("com o anúncio no ar, nem quem cuida devolve", returns(s) == 409)
 erase(basic(ADMIN))
 have = world.coins.get(ANA, 0)
-check("apagado o anúncio, quem cuida pode devolver", give_back(s) == 200 and world.coins[ANA] == have + 50 * COIN)
+check("apagado o anúncio, quem cuida pode devolver", returns(s) == 200 and world.coins[ANA] == have + 50 * COIN)
+
+wipe = lambda iri, h: client.post("/api/announcements/delete", data={"iri": iri}, headers=h)  # noqa: E731
+on_list = lambda channel, iri: iri in client.get("/api/announcements", params={"channel": channel}).text  # noqa: E731
+s, n = bought(ANA), len(CHAT)
+iri = publish(s, images=4, text="álbum").json()["iri"]
+check("um álbum no Telegram são várias mensagens", len(CHAT) == n + 4)
+check("…e apagar tira todas", wipe(iri, {"X-Order": s}).status_code == 200 and len(CHAT) == n, CHAT)
+s = bought(ANA)
+first = publish(s, text="o primeiro").json()["iri"]
+release(s)
+second = publish(s, text="o corrigido").json()["iri"]
+check("quem cuida apaga o primeiro anúncio: o segundo, que está no ar, continua valendo", wipe(first, basic(ADMIN)).status_code == 200
+      and on_air(s, "telegram")["st"] == "sent" and look(s)["gifts"]["open"] and returns(s) == 409, look(s)["channels"])
+s = bought(ANA)
+iri, chain = publish(s, text="da rede velha").json()["iri"], Config.HIDRO["chain"]
+Config.HIDRO["chain"] = 10201
+check("anúncio pago numa rede da moeda que ficou pra trás: quem cuida apaga, e o registro sai",
+      wipe(iri, basic(ADMIN)).status_code == 200 and not on_list("telegram", iri))
+Config.HIDRO["chain"] = chain
+s = bought(ANA)
+iri, n = publish(s, text="estado caiu").json()["iri"], len(CHAT)
+state.change = failing(lambda k, d: k.startswith("orders/") and any(c.get("st") == "deleted" for c in d["channels"].values()))
+r = wipe(iri, {"X-Order": s})
+state.change = real_change
+check("apagou na rede e não deu pra anotar: a pessoa vê o erro, e o registro fica", r.status_code == 409 and "Apaguei na rede" in r.text
+      and len(CHAT) == n - 1
+      and on_list("telegram", iri) and on_air(s, "telegram")["st"] == "deleting", r.text)
+check("…e apagar de novo termina", wipe(iri, {"X-Order": s}).status_code == 200 and on_air(s, "telegram")["st"] == "deleted"
+      and not on_list("telegram", iri))
+s = bought(ANA)
+publish(s, text="morreu apagando")
+edit_channel(s, "telegram", st="deleting", at=int(time.time()) - orders.DEAD - 1)
+check("morreu no meio de apagar: conta como no ar, e nada fica preso", look(s)["gifts"]["open"] and post("gifts", s, to=BIA).status_code == 200)
+s = bought(ANA)
+iri = publish(s, "gcal", title="Pedal", event_start="2027-01-10T08:00").json()["iri"]
+NET["calendar"] = "refuse"
+r = wipe(iri, {"X-Order": s})
+check("a Agenda não achou o evento: pode ser falta de acesso, então não conta como apagado", r.status_code == 422
+      and on_list("gcal", iri) and on_air(s, "gcal")["st"] == "sent", r.text)
+NET["calendar"] = "gone"
+check("…já apagado por lá, conta", wipe(iri, {"X-Order": s}).status_code == 200 and not on_list("gcal", iri))
+NET["calendar"] = "ok"
+s, n = bought(ANA), len(CHAT)
+iri = publish(s, text="de ontem").json()["iri"]
+ttl_store.update(lambda g: g.set((ttl_store.URIRef(iri), ttl_store.DCTERMS.date,
+                                  ttl_store.Literal("2026-01-01T00:00:00+00:00", datatype=ttl_store.XSD.dateTime))))
+r = wipe(iri, {"X-Order": s})
+check("passadas 24 horas, só quem cuida apaga", r.status_code == 403 and "24h" in r.text and len(CHAT) == n + 1
+      and wipe(iri, basic(ADMIN)).status_code == 200 and len(CHAT) == n, r.text)
 s = bought(ANA)
 r = publish(s, "instagram", images=1, caption="post pago")
 short = r.json()["iri"].rsplit("ig-", 1)[-1]
 gone = lambda h: client.post("/api/posts/delete", data={"shortcode": short}, headers=h)  # noqa: E731
 check("Instagram: mesmas regras", gone({"X-Order": thief}).status_code == 403 and gone(basic(BOT)).status_code == 403
       and gone({"X-Order": s}).status_code == 200 and look(s)["channels"]["instagram"]["st"] == "deleted")
+s = bought(ANA)
+short = publish(s, "instagram", images=1, caption="popular").json()["iri"].rsplit("ig-", 1)[-1]
+MEDIA[short]["likes"] = 5
+check("com 5 curtidas, quem pagou não apaga mais", gone({"X-Order": s}).status_code == 403 and "gone" not in MEDIA[short])
+check("…quem cuida, sim, e o pedido fica sabendo", gone(basic(ADMIN)).status_code == 200 and MEDIA[short]["gone"]
+      and on_air(s, "instagram")["st"] == "deleted")
+s = bought(ANA)
+short = publish(s, "instagram", images=1, caption="sem resposta ao apagar").json()["iri"].rsplit("ig-", 1)[-1]
+NET["instagram"] = "timeout_before"
+r = gone({"X-Order": s})
+check("o Instagram não respondeu ao apagar: continua no ar, e diz o que fazer", r.status_code == 422 and "Tente apagar de novo" in r.text
+      and on_air(s, "instagram")["st"] == "sent", r.text)
+NET["instagram"], IG["lost_access"] = "ok", True
+r = gone({"X-Order": s})
+check("o token de apagar perdeu o acesso: não diz que apagou", r.status_code == 422 and "continua no ar" in r.text
+      and on_air(s, "instagram")["st"] == "sent" and short in client.get("/api/posts").text, r.text)
+IG["lost_access"] = False
+MEDIA[short]["gone"] = True
+check("…e o que alguém já apagou por lá, sai", gone({"X-Order": s}).status_code == 200 and on_air(s, "instagram")["st"] == "deleted")
+s = bought(ANA)
+NET["instagram"], IG["blind"] = "timeout_after", True
+r = publish(s, "instagram", images=1, caption="saiu, mas não aparece")
+NET["instagram"], IG["blind"] = "ok", False
+short = r.json()["iri"].rsplit("ig-", 1)[-1]
+check("saiu e o Instagram não disse qual é: publicado, sem link", r.status_code == 200 and on_air(s, "instagram")["url"] == "", r.text)
+r = gone({"X-Order": s})
+check("…e quem pagou não consegue “apagar” o que o sabiá não sabe qual é", r.status_code == 409 and "Não sei qual" in r.text
+      and on_air(s, "instagram")["st"] == "sent", r.text)
+check("…quem cuida tira da lista, depois de apagar por lá", gone(basic(ADMIN)).status_code == 200
+      and on_air(s, "instagram")["st"] == "deleted")
 iri = publish(basic(BOT), text="do robô").json()["iri"]
 check("o robô apaga o que publicou", erase(basic(BOT)).status_code == 200)
 iri = publish(basic(BOT), text="rascunho do robô", posted=False).json()["iri"]
@@ -825,8 +1147,71 @@ tokens._write_env = lambda k, v: 1 / 0
 r = client.post("/api/token-refresh")
 check("renovar sem conseguir guardar é falha (o job fica vermelho)", r.status_code == 502 and r.json()["persist_error"], r.text)
 
+print("\n14) o que entra e o que sai")
+check("nenhuma página que rode script de fora", all(client.get(p).status_code == 404 for p in ("/docs", "/redoc", "/openapi.json")))
+check("uma pessoa sozinha não gasta a cota do dia do Instagram", orders.MAX_REFUNDS * orders.MAX_TRIES * 10 <= 300)
+matrix = lambda file: publish(basic(ADMIN), "universal", images=1, file=file, blocks="oi")  # noqa: E731
+for mime in ("text/html", "image/svg+xml", "application/xhtml+xml", "application/octet-stream"):
+    evil = ("foto.jpg", b"<script>alert(1)</script>", mime)
+    check(f"arquivo {mime} é recusado", matrix(evil).status_code == 400 and publish(basic(ADMIN), "instagram", images=1, file=evil).status_code == 400
+          and publish(basic(ADMIN), images=1, file=evil).status_code == 400)
+iri = matrix(("f.jpg", PNG, "image/jpeg")).json()["iri"]
+picture = lambda: client.get("/api/universal/image", params={"iri": iri, "i": 0})  # noqa: E731
+check("imagem sai como imagem", picture().headers["content-type"] == "image/jpeg")
+real_image = main.storage.read_image
+main.storage.read_image = lambda url: (b"<script>alert(1)</script>", "text/html")
+check("o que já estava guardado com outro formato não sai como página", picture().headers["content-type"] == "application/octet-stream"
+      and picture().headers["x-content-type-options"] == "nosniff")
+main.storage.read_image = real_image
+for name in ("nota.exe", "foto.a b", "foto.<b>", "foto.{x}", "foto.`", "x" * 300 + ".html"):
+    r = publish(bought(person(0x8000)), "instagram", images=1, file=(name, PNG, "image/png"), caption=f"nome {name[:9]}")
+    check(f"nome de arquivo {name[:12]!r} não vai parar em lugar nenhum", r.status_code == 200 and r.json()["warning"] == ""
+          and r.json()["image_urls"][0].endswith("-1.png"), r.text)
+r = publish(bought(person(0x8001)), "instagram", images=1, caption="palavra " * 260)
+check("legenda comprida numa linha só: o nome do arquivo cabe no Cloud Storage", r.status_code == 200
+      and len(r.json()["image_urls"][0].rsplit("/", 1)[1]) < 120, r.text)
+Config.SMTP_HOST, Config.EMAIL_FROM, Config.EMAIL_TO = "smtp", "sabia@example", "ana@example;bia@example"
+r = client.get("/api/config")
+check("a lista de e-mails não sai na resposta pública", r.json()["channels"]["email"] == {"configured": True, "target": "a lista do coletivo"}
+      and "ana@example" not in r.text)
+Config.SMTP_HOST = Config.EMAIL_FROM = Config.EMAIL_TO = ""
+
+builds, real_grid = [], main._classified_grid
+main._classified_grid = lambda g: (builds.append(1), real_sleep(0.2), ["grade"])[2]
+main._grid_changed()
+check("a grade é montada uma vez, por mais gente que chegue junto", together(12, lambda i: client.get("/api/posts").json()) == [["grade"]] * 12
+      and len(builds) == 1, len(builds))
+main._grid = (main._grid[0] - 100, ["a de antes"])
+got = [g[0] for g in together(8, lambda i: client.get("/api/posts").json())]
+check("…e quem chega durante a montagem leva a anterior, sem esperar", len(builds) == 2 and got.count("a de antes") >= 6, got)
+main._classified_grid = real_grid
+main._grid_changed()
+
+import pyshacl  # noqa: E402
+inside, worst, real_shacl = [0], [0], pyshacl.validate
+
+
+def one_at_a_time(data, **k):
+    inside[0] += 1
+    worst[0] = max(worst[0], inside[0])
+    real_sleep(0.15)
+    inside[0] -= 1
+    return True, ttl_store.rdflib.Graph(), ""
+
+
+pyshacl.validate = one_at_a_time
+together(4, lambda i: real_validate("") if i % 2 else ttl_store.classify(ttl_store.rdflib.Graph()))
+pyshacl.validate = real_shacl
+check("a conferência do dataset é uma de cada vez (duas juntas estragam o leitor dela)", worst[0] == 1, worst)
+off, ttl_store.validate = ttl_store.validate, lambda ttl: 1 / 0
+r = publish(bought(person(0x8002)), text="sem conferência")
+check("a conferência caiu depois de gravar: o anúncio está na lista, e ninguém diz que não", r.status_code == 200
+      and r.json()["warning"] == "" and on_list("telegram", r.json()["iri"]), r.text)
+check("…e a matriz também", matrix(("f.jpg", PNG, "image/jpeg")).status_code == 200)
+ttl_store.validate = off
+
 # ═════════════════════════════════════════════════════════════════════════════════════════════
-print("\n14) a página")
+print("\n15) a página")
 r = client.get("/")
 page, policy = r.text, r.headers["content-security-policy"]
 own = re.findall(r"<script>(.*?)</script>", page, re.S)

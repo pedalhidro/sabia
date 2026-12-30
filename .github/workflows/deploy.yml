@@ -1,9 +1,10 @@
 name: deploy
 
 # Deploy do ph-composer no Cloud Run a cada push na main. `gcloud run deploy --source .`
-# só rebuilda a imagem e publica — PRESERVA env vars, secrets (ig-access-token/ig-manage-token),
-# acesso público e escala já configurados por deploy.sh. Pra MUDAR env/secrets, rode deploy.sh
-# (ele faz o --set-env-vars/--set-secrets completo); este workflow é só código.
+# só rebuilda a imagem e publica — PRESERVA env vars, secrets (ig-access-token/ig-manage-token) e
+# acesso público já configurados por deploy.sh. Pra MUDAR env/secrets, rode deploy.sh (ele faz o
+# --set-env-vars/--set-secrets completo); este workflow é código, memória e simultaneidade (as
+# mesmas do deploy.sh, que diz por quê).
 
 on:
   push:
@@ -31,4 +32,7 @@ jobs:
 
       - name: deploy ph-composer
         run: |
-          gcloud run deploy ph-composer --source . --project pedal-hidrografico --region southamerica-east1 --quiet
+          gcloud run deploy ph-composer --source . --project pedal-hidrografico --region southamerica-east1 --quiet \
+            --concurrency 20 --memory 1Gi
+          # uma volta de versão feita no console prende o tráfego nela: sem isto, nada novo entra no ar
+          gcloud run services update-traffic ph-composer --to-latest --project pedal-hidrografico --region southamerica-east1 --quiet

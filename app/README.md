@@ -6,7 +6,7 @@ canal, cada uma com **preview ao vivo**, limites e validação próprios:
 | canal | provedor | texto | mídia |
 | --- | --- | --- | --- |
 | Instagram | Graph API (fluxo próprio, `instagram.py`) | legenda ≤2150 | 1–10 JPEG, em ordem |
-| Reel | Graph API (`media_type=REELS`, mesma conta/token) | legenda ≤2150 (funciona igual à do post) | 1 vídeo MP4/MOV, 9:16, 3 s–15 min |
+| Reel | Graph API (`media_type=REELS`, mesma conta/token) | legenda ≤2150 (funciona igual à do post) | 1 vídeo MP4/MOV, 9:16, 3 s–15 min, até 31 MB (o Cloud Run recusa envio de mais de 32) |
 | WhatsApp | Whapi.Cloud (`channels.py`; ver aviso de ToS em `scripts/post_whatsapp.py`) | ≤2150 | ≤1 |
 | Telegram | Bot API oficial | ≤1024 (legenda) | ≤10, em ordem (media group) |
 | Mastodon | API da instância | ≤500 | ≤4, em ordem |
@@ -56,7 +56,7 @@ Ler é de todo mundo. Publicar e apagar dependem do `mode` de `app/hidroreais.js
 | `mode` | quem publica | quem apaga |
 | --- | --- | --- |
 | `livre` | qualquer pessoa | qualquer pessoa |
-| `senha` | quem cuida do sabiá e o robô do Telegram | quem cuida apaga tudo; o robô, só o que ele publicou |
+| `senha` | quem cuida do sabiá e o robô do Telegram | quem cuida apaga tudo, a qualquer hora e com quantas curtidas tiver; o robô, só o que ele publicou |
 | `pago` | os dois acima, e quem paga em hidroreais | igual, e quem pagou apaga o próprio anúncio até dar os presentes |
 
 Quem cuida entra com a senha `ADMIN_PASSWORD`; o robô (`pedalbot`) manda a `BOT_PASSWORD`.
@@ -81,11 +81,14 @@ uma ganha `gift_each` da conta do sabiá.
   (`Anúncio K7F3-9QXM`). O navegador inventa um segredo e o guarda; o código sai dele. Antes de
   o dinheiro chegar, o servidor não guarda nada. Quem perde o segredo (limpou o navegador sem
   guardar o link do pedido) perde o pedido: quem cuida pode devolver o dinheiro.
-- **Preço e presente ficam fixados quando o pagamento chega.** Mudar o arquivo não muda pedido pago.
+- **Preço e presente ficam fixados quando a página vê o pagamento pela primeira vez.** Mudar o
+  arquivo depois não muda esse pedido; mude quando ninguém estiver no meio de um pagamento.
 - **Uma rede recusou?** A vez volta. **Não respondeu?** O sabiá não repete sozinho, porque o
-  anúncio pode ter saído: no Instagram ele mesmo confere, nas outras pergunta a quem publicou.
-- **Devolução:** quem pagou pega o dinheiro de volta enquanto nada saiu; quem cuida, enquanto não
-  houver nada no ar nem presente dado. Pagamento errado ou em dobro também volta.
+  anúncio pode ter saído: no Instagram ele mesmo confere (e só diz que não saiu depois de 5
+  minutos), nas outras pergunta a quem publicou.
+- **Devolução:** quem pagou pega o dinheiro de volta enquanto nada saiu, até 5 vezes por dia (os
+  envios do dia são de todo mundo); quem cuida, enquanto não houver nada no ar nem presente dado.
+  Pagamento errado ou em dobro também volta.
 - **Os presentes abrem com o anúncio no ar** (Agenda e e-mail sozinhos não contam). Depois do
   primeiro, só quem cuida apaga o anúncio. O dimdim manda até 20 transferências por dia de cada conta.
 - **O que ele não resolve:** alguém pode convidar a si mesmo com um segundo telefone e se
@@ -113,9 +116,25 @@ quem publicou cada anúncio em `authors/…`.
 4. `scripts/cobranca.sh conferir` sem nenhum ✗.
 5. Troque o `mode` pra `"pago"`.
 
-Pra parar às pressas: `mode` `"senha"`. Para tudo o que é de quem pagou, inclusive presentes, e
-volta de onde estava com `"pago"`. **Nunca apague o secret `sabia-wallet-key`**: é o dinheiro que
-está na conta.
+### Parar, trocar a senha, achar um pagamento
+
+- **Parar às pressas:** `mode` `"senha"`. Para tudo o que é de quem pagou, inclusive presentes, e
+  volta de onde estava com `"pago"`. Não volte a versão pelo console do Cloud Run pra isso: a antiga
+  pode ser uma em que qualquer pessoa publica.
+- **Trocar a senha de quem cuida** (o segundo comando é o que derruba a antiga):
+
+  ```bash
+  openssl rand -base64 30 | tr '+/' '-_' | tr -d '\n' | gcloud secrets versions add sabia-admin-password --data-file=- --project=pedal-hidrografico
+  ```
+
+  ```bash
+  gcloud run services update ph-composer --project=pedal-hidrografico --region=southamerica-east1 --update-labels=senha=$(date +%s)
+  ```
+
+- **"Paguei e a página não viu":** quem cuida procura pelo nome, pelo endereço ou pela mensagem. Se
+  está no dimdim e não na lista, apague `payments/<rede>/<conta>.json` do bucket privado e publique
+  de novo: o sabiá relê tudo desde o `start_block`. Os pedidos não se perdem.
+- **Nunca apague o secret `sabia-wallet-key`:** é o dinheiro que está na conta.
 
 ### Ensaiar sem gastar
 
@@ -230,7 +249,7 @@ lista do que falta).
 | Telegram | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (`@nomedocanal` ou `-100…`; o bot precisa ser admin) |
 | Mastodon | `MASTODON_BASE_URL` (ex.: `https://ciclo.social`), `MASTODON_ACCESS_TOKEN` (escopo write) |
 | Reddit | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_USERNAME`, `REDDIT_PASSWORD`, `REDDIT_SUBREDDIT` (app tipo "script" em reddit.com/prefs/apps) |
-| E-mail | `SMTP_HOST`, `SMTP_PORT` (587; 465 = SSL), `SMTP_USER`, `SMTP_PASSWORD`, `EMAIL_FROM`, `EMAIL_TO` (vírgulas separam) |
+| E-mail | `SMTP_HOST`, `SMTP_PORT` (587; 465 = SSL), `SMTP_USER`, `SMTP_PASSWORD`, `EMAIL_FROM`, `EMAIL_TO` (ponto e vírgula separa) |
 | Agenda | `GCAL_CALENDAR_ID` (id `…@group.calendar.google.com` da agenda do grupo), `GCAL_TIMEZONE` (padrão `America/Sao_Paulo`). **Sem token**: a credencial é ADC — na Cloud Run, compartilhe a agenda com a SA de runtime ("Fazer alterações em eventos"); localmente, `gcloud auth application-default login` |
 | ✨ Alt por IA | `ANTHROPIC_API_KEY` (console.anthropic.com) — opcional; sem ela o botão some e o resto funciona normal |
 

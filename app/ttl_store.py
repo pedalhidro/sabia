@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import random
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -569,6 +570,11 @@ def set_metrics(g: rdflib.Graph, iri: str, likes: int, comments: int, views: int
     g.add((s, PH.viewCount, Literal(int(views))))
 
 
+# O pyshacl usa o pyparsing, que não aguenta duas requisições montando a gramática ao mesmo tempo:
+# estraga de vez, e daí em diante toda conferência desta instância falha.
+_shacl = threading.Lock()
+
+
 def classify(g: rdflib.Graph) -> rdflib.Graph:
     """Executa as sh:rule (SHACL-AF) e devolve uma CÓPIA com os tipos
     ph:AppOwnedInstagramPost / ph:DeletableInstagramPost materializados.
@@ -586,7 +592,8 @@ def classify(g: rdflib.Graph) -> rdflib.Graph:
     shapes = rdflib.Graph()
     for f in ("definitions/ontology.ttl", "definitions/shapes.ttl"):
         shapes.parse(str(ROOT / f), format="turtle")
-    shacl_validate(inferred, shacl_graph=shapes, advanced=True, inplace=True)
+    with _shacl:
+        shacl_validate(inferred, shacl_graph=shapes, advanced=True, inplace=True)
     return inferred
 
 
@@ -622,7 +629,8 @@ def validate(ttl_text: str) -> dict:
 
     data = rdflib.Graph()
     data.parse(data=ttl_text, format="turtle")
-    _, res, _ = shacl_validate(data, shacl_graph=shapes, ont_graph=onto, advanced=True)
+    with _shacl:
+        _, res, _ = shacl_validate(data, shacl_graph=shapes, ont_graph=onto, advanced=True)
     SH = rdflib.Namespace("http://www.w3.org/ns/shacl#")
     viols = [
         str(res.value(r, SH.resultMessage))

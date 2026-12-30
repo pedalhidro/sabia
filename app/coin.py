@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 from decimal import Decimal, InvalidOperation
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import state
 from config import Config
@@ -30,7 +30,8 @@ log = logging.getLogger("coin")
 COIN = 10 ** 18
 NAME, VERSION = "Hidroreais", "1"
 CONFIRM = 3             # blocos (5 s cada) por cima antes de acreditar num pagamento
-OVERLAP = 60            # blocos relidos a cada olhada: um nó atrasado responde "nada" sem avisar
+SPAN = 9000             # blocos por pergunta: o nó reserva só lê 10 mil por vez
+OVERLAP = 8000          # blocos (11 h) relidos a cada olhada: um nó às vezes responde "nada" sem avisar
 MIN_VALUE = COIN        # menos de 1 hidroreal é poeira e nem entra na lista
 SAVE_EVERY = 10_000     # blocos (umas 14 h) sem pagamento novo antes de gravar até onde já olhou
 
@@ -155,9 +156,13 @@ SILENT = "A rede da moeda não respondeu. Tente de novo em instantes."
 
 def rpc(method: str, *params):
     """Pergunta ao primeiro nó que souber responder."""
+    return _ask(setting("rpc"), method, *params)
+
+
+def _ask(nodes: List[str], method: str, *params):
     now = time.monotonic()
     said, refused = "", False
-    for url in sorted(setting("rpc"), key=lambda u: _slow.get(u, 0) > now):
+    for url in sorted(nodes, key=lambda u: _slow.get(u, 0) > now):
         try:
             answer = _json(url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)})
         except Trouble as exc:
@@ -169,6 +174,29 @@ def rpc(method: str, *params):
         said, refused = str(answer.get("error") if isinstance(answer, dict) else answer)[:200], True
     log.warning("%s: nenhum nó respondeu (%s)", method, said)
     raise Trouble(SILENT, sure=refused)
+
+
+def _entries(where: dict) -> Tuple[List[dict], int]:
+    """Os registros de uma faixa de blocos, juntando o que CADA nó diz, e quantos nós responderam.
+    Junta por transação, não por registro: dois nós podem dar posições diferentes pra mesma, e
+    somar as duas inventaria um pagamento."""
+    got: Dict[str, List[dict]] = {}
+    heard, trouble, now = 0, None, time.monotonic()
+    for url in sorted(setting("rpc"), key=lambda u: _slow.get(u, 0) > now):
+        if heard and _slow.get(url, 0) > now:
+            continue                       # travou há pouco: ninguém precisa esperar por ele de novo
+        mine: Dict[str, List[dict]] = {}
+        try:
+            for entry in _ask([url], "eth_getLogs", where):
+                mine.setdefault(entry["transactionHash"], []).append(entry)
+        except Trouble as exc:
+            trouble = trouble if trouble and trouble.sure else exc
+            continue
+        heard += 1
+        got.update({tx: found for tx, found in mine.items() if len(found) > len(got.get(tx, []))})
+    if not heard:
+        raise trouble
+    return [entry for found in got.values() for entry in found], heard
 
 
 def _dimdim(path: str):
@@ -215,6 +243,8 @@ def check() -> None:
     try:
         if _call(setting("token"), "DOMAIN_SEPARATOR()") != domain():
             raise Closed("Publicar está fechado: a moeda configurada não confere com a da rede.")
+        if int(rpc("eth_blockNumber"), 16) < setting("start_block"):
+            raise Closed("Publicar está fechado: start_block está depois do último bloco da rede.")
         if int.from_bytes(_call(setting("memos"), "MAX_LENGTH()"), "big") < 40:
             raise Closed("Publicar está fechado: o contrato de recados não é o configurado.")
         about = _dimdim("/config")
@@ -257,7 +287,7 @@ def member(address: str) -> Optional[dict]:
 TRANSFER = _topic("Transfer(address,address,uint256)")
 MEMO = _topic("Memo(address,address,string)")
 
-_seen: Optional[dict] = None    # {"next": bloco, "payments": {id: pagamento}}
+_seen: Optional[dict] = None    # {"next": bloco, "last": bloco, "payments": {id: pagamento}}
 _saved = 0                      # até onde o estado gravado já sabe
 _looked = float("-inf")         # quando olhou a rede por último
 _failed = float("-inf")         # …e quando ela não respondeu
@@ -308,20 +338,24 @@ def _save(seen: dict) -> None:
 
 
 def _look(seen: dict) -> bool:
-    """Lê os blocos novos e acrescenta os pagamentos em seen. Diz se achou algum."""
+    """Lê os blocos novos e acrescenta os pagamentos em seen. Diz se achou algum.
+
+    Depois de seen["next"] ninguém volta muito atrás, e um pagamento que ficasse lá estaria perdido.
+    Por isso um bloco só conta como lido quando DOIS nós o mostraram, ou um só em duas olhadas."""
     head = int(rpc("eth_blockNumber"), 16) - CONFIRM
     start = max(seen["next"] - OVERLAP, setting("start_block"))
-    span, until, found = head - start + 1, time.monotonic() + 25, False
+    span, until, found = SPAN, time.monotonic() + 25, False
+    before = seen.get("last", 0)            # até onde a olhada anterior chegou
     while start <= head and time.monotonic() < until:
         end = min(start + span - 1, head)
         try:
-            entries = rpc("eth_getLogs", {
+            entries, heard = _entries({
                 "address": setting("token"), "fromBlock": hex(start), "toBlock": hex(end),
                 "topics": [TRANSFER, None, "0x" + _word(account()).hex()]})
         except Trouble as exc:
             if not exc.sure or span <= 1000:
                 raise
-            span = max(1000, min(span // 2, 9000))   # o nó reserva só lê 10 mil blocos por vez
+            span //= 2
             continue
         count: Dict[str, int] = {}
         for entry in sorted(entries, key=lambda e: (int(e["blockNumber"], 16), int(e["logIndex"], 16))):
@@ -331,8 +365,10 @@ def _look(seen: dict) -> bool:
             if pid not in seen["payments"] and int(entry["data"], 16) >= MIN_VALUE:
                 seen["payments"][pid] = _payment(entry, n)
                 found = True
-        start = end + 1
-        seen["next"] = max(seen["next"], start)
+        read = end + 1 if heard > 1 else min(end + 1, before)
+        if start <= seen["next"] < read:
+            seen["next"] = read
+        start = seen["last"] = end + 1
     return found
 
 
@@ -396,6 +432,6 @@ def send(to: str, value: int, nonce: bytes) -> str:
         return answer["hash"]
     why = str(answer.get("error") if isinstance(answer, dict) else answer)[:200]
     log.error("o dimdim recusou um envio: %s", why)
-    if "limit" in why:
+    if "daily limit" in why:              # outros "limit" são do nó dele, e passam num instante
         raise Trouble("O dimdim já fez todos os envios de hoje pro sabiá. Tente de novo amanhã.", sure=True)
     raise Trouble("O dimdim não aceitou o envio agora. Tente mais tarde ou fale com quem cuida do sabiá.", sure=True)
