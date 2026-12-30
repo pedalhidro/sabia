@@ -109,7 +109,7 @@ class World:
             self.coins[to] = self.coins.get(to, 0) + coin.units(amount)
             self.head += bury
         coin._looked = float("-inf")
-        return f"{tx[2:]}-3"
+        return f"{tx[2:]}-0"
 
     def __call__(self, url, body=None, timeout=12):
         if url.endswith("/relay/transfer"):

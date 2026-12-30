@@ -307,8 +307,8 @@ world.receipts["0x" + "ab" * 32] = {"logs": logs}
 forget()
 (TMP / "state" / "payments" / "10200" / f"{SABIA}.json").unlink()
 check("dois pagamentos na mesma transação: cada recado vale só pro seu", look(a)["paid"] and look(b)["paid"]
-      and orders.find(a)[0] == "ab" * 32 + "-1" and orders.find(b)[0] == "ab" * 32 + "-3"
-      and coin.payments()["ab" * 32 + "-4"]["text"] == "", {k: v["text"] for k, v in coin.payments().items()})
+      and orders.find(a)[0] == "ab" * 32 + "-0" and orders.find(b)[0] == "ab" * 32 + "-1"
+      and coin.payments()["ab" * 32 + "-2"]["text"] == "", {k: v["text"] for k, v in coin.payments().items()})
 
 s3 = secret()
 message = look(s3)["message"]
@@ -318,6 +318,13 @@ check("nó atrasado: ainda não vê", not look(s3)["paid"])
 world.hidden, world.head = 0, world.head + 5
 coin._looked = float("-inf")
 check("…e acha depois, relendo os blocos de trás", look(s3)["paid"])
+tx, known = "0x" + pid3[:64], len(coin.payments())
+for e in world.receipts[tx]["logs"]:   # a rede trocou o bloco: mesma transação, outro lugar
+    e.update(logIndex=hex(int(e["logIndex"], 16) + 20), blockNumber=hex(world.head))
+world.head += 5
+coin._looked = float("-inf")
+check("bloco trocado pela rede: continua sendo um pagamento só", look(s3)["paid"] and look(s3)["extras"] == []
+      and len(coin.payments()) == known, look(s3))
 other = secret()
 unseen = world.pay(ANA, text=look(secret())["message"])
 check("segredo alheio não devolve o pagamento dos outros", post("refund", other, payment=pid3).status_code == 403

@@ -269,7 +269,8 @@ def _key() -> str:
 
 def payments(max_age: float = float("inf")) -> Dict[str, dict]:
     """{id: {from, value, text, block}} do que já chegou na conta do sabiá, olhando a rede antes se
-    a última olhada tem mais que max_age segundos. O id é "<transação>-<posição>" e não muda."""
+    a última olhada tem mais que max_age segundos. O id é "<transação>-<n>", n contando só os
+    pagamentos pro sabiá dentro dela: não muda nem se a rede trocar o bloco em que ela entrou."""
     global _seen, _saved, _looked, _failed
     with _seen_lock:
         if _seen is None:
@@ -321,34 +322,35 @@ def _look(seen: dict) -> bool:
                 raise
             span = max(1000, min(span // 2, 9000))   # o nó reserva só lê 10 mil blocos por vez
             continue
-        for entry in entries:
-            pid = f"{entry['transactionHash'][2:]}-{int(entry['logIndex'], 16)}"
+        count: Dict[str, int] = {}
+        for entry in sorted(entries, key=lambda e: (int(e["blockNumber"], 16), int(e["logIndex"], 16))):
+            tx = entry["transactionHash"]
+            n = count[tx] = count.get(tx, -1) + 1
+            pid = f"{tx[2:]}-{n}"
             if pid not in seen["payments"] and int(entry["data"], 16) >= MIN_VALUE:
-                seen["payments"][pid] = _payment(entry)
+                seen["payments"][pid] = _payment(entry, n)
                 found = True
         start = end + 1
         seen["next"] = max(seen["next"], start)
     return found
 
 
-def _payment(entry: dict) -> dict:
-    """O pagamento e o recado que veio com ele: na mesma transação, o último recado de quem pagou
-    pro sabiá antes da transferência (é a ordem em que o dimdim manda)."""
+def _payment(entry: dict, n: int) -> dict:
+    """O n-ésimo pagamento de uma transação e o recado que veio com ele: o último recado de quem
+    pagou pro sabiá antes da transferência (é a ordem em que o dimdim manda)."""
     payer, me = entry["topics"][1], entry["topics"][2]
-    at = int(entry["logIndex"], 16)
     said = ""
-    receipt = rpc("eth_getTransactionReceipt", entry["transactionHash"])
-    before = sorted((e for e in receipt["logs"] if int(e["logIndex"], 16) < at),
-                    key=lambda e: int(e["logIndex"], 16), reverse=True)
-    for e in before:
+    logs = rpc("eth_getTransactionReceipt", entry["transactionHash"])["logs"]
+    for e in sorted(logs, key=lambda e: int(e["logIndex"], 16)):
         topics, where = [t.lower() for t in e["topics"]], e["address"].lower()
         if where == setting("memos").lower() and topics == [MEMO, payer.lower(), me.lower()]:
             raw = bytes.fromhex(e["data"][2:])
             size = int.from_bytes(raw[32:64], "big")
             said = raw[64:64 + size].decode("utf-8", "replace")
-            break
         if where == setting("token").lower() and topics[:1] == [TRANSFER] and topics[-1] == me.lower():
-            break                      # daqui pra trás os recados são de outro pagamento
+            if n == 0:
+                break
+            n, said = n - 1, ""        # os recados até aqui eram dos pagamentos anteriores
     return {"from": "0x" + payer[-40:].lower(), "value": str(int(entry["data"], 16)),
             "text": said[:300], "block": int(entry["blockNumber"], 16)}
 
