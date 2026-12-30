@@ -55,8 +55,11 @@ sys.path.insert(0, str(APP))
 import channels  # noqa: E402
 import coin  # noqa: E402
 import instagram  # noqa: E402
+import tokens  # noqa: E402
 
 COIN = coin.COIN
+tokens.ENV_PATH = TMP / ".env"        # o token de mentira NUNCA vai pro .env de verdade
+tokens.ENV_PATH.write_text("IG_ACCESS_TOKEN=IGfake\n", encoding="utf-8")
 
 
 # ── a rede da moeda e o dimdim, de mentira ───────────────────────────────────────────────────
@@ -315,7 +318,7 @@ def serve(port: int) -> None:
             time.sleep(2)
             world.head += 1
     threading.Thread(target=mine, daemon=True).start()
-    access.ROUTES.update({p: {"keeper", "bot", "payer", "anyone"} for p in ("/__fake", "/__dimdim/pay")})
+    access.ROUTES.update({p: {"keeper", "bot", "anyone"} for p in ("/__fake", "/__dimdim/pay")})
 
     @main.app.get("/__dimdim/")
     @main.app.get("/__dimdim")

@@ -29,8 +29,8 @@ ROUTES = {
     "/api/publish": {"keeper", "bot", "payer"},
     "/api/announcements/delete": {"keeper", "bot", "payer"},   # cada um só o que publicou;
     "/api/posts/delete": {"keeper", "bot", "payer"},           # quem cuida, qualquer um
-    "/api/alt-suggest": {"keeper", "bot", "payer", "anyone"},  # tem teto por dia
-    "/api/token-refresh": {"keeper", "bot", "payer", "anyone"},   # job semanal; repetir não faz nada
+    "/api/alt-suggest": {"keeper", "bot", "anyone"},           # tem teto por dia
+    "/api/token-refresh": {"keeper", "bot", "anyone"},         # job semanal; repetir não faz nada
     "/api/order/settle": {"payer"},
     "/api/order/gifts": {"payer"},
     "/api/order/refund": {"payer"},
@@ -101,11 +101,17 @@ def enter(request: Request) -> str:
         raise Refused("Este pedido veio de outro site.", 403)
     if path not in ROUTES:
         raise Refused("O sabiá não faz isso.", 403)
-    me = who(request)
-    if mode() == "livre" and path in OPEN:
-        return me if me in ("keeper", "bot") else "anyone"
-    if me in ROUTES[path]:
-        if me == "payer" and path != "/api/alt-suggest" and closed():
+    allowed = {"keeper", "bot", "anyone"} if mode() == "livre" and path in OPEN else ROUTES[path]
+    try:
+        me = who(request)
+    except Refused:
+        if "anyone" not in allowed:
+            raise
+        me = "anyone"     # numa porta aberta, uma senha velha (do robô, do job semanal) não atrapalha
+    if "anyone" in allowed and me == "payer":
+        me = "anyone"
+    if me in allowed:
+        if me == "payer" and closed():
             raise Refused(closed())
         return me
     if "keeper" not in ROUTES[path] or ROUTES[path] == {"keeper"}:

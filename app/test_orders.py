@@ -19,7 +19,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 from fakes import (ADMIN, ANA, ANA_WALLET, BIA, BOT, CAU, DEO, EVA, FIA, GIL, KEY, NET, OUT, SABIA, STRANGER,
-                   TMP, channels, coin, forget, person, real_sleep, slow, world)
+                   TMP, channels, coin, forget, person, real_sleep, slow, tokens, world)
 
 import access
 import main
@@ -130,7 +130,7 @@ def allowed(path, headers) -> bool:
 
 
 WHO = {"ninguém": {}, "quem cuida": basic(ADMIN), "robô": basic(BOT), "senha errada": basic("x" * 20)}
-WANT = {"livre": {"ninguém": 3, "quem cuida": 5, "robô": 3, "senha errada": 0},
+WANT = {"livre": {"ninguém": 3, "quem cuida": 5, "robô": 3, "senha errada": 3},   # o robô já manda uma senha hoje
         "senha": {"ninguém": 0, "quem cuida": 5, "robô": 3, "senha errada": 0},
         "pago": {"ninguém": 0, "quem cuida": 5, "robô": 3, "senha errada": 0},
         "Pago ": {"ninguém": 0, "quem cuida": 5, "robô": 3, "senha errada": 0}}
@@ -147,6 +147,9 @@ try:
     check("modo senha: a porta para quem traz um pedido", False)
 except orders.Refused:
     check("modo senha: a porta para quem traz um pedido", True)
+check("o job semanal do token passa em qualquer modo, mesmo com uma senha velha", all(
+    [Config.HIDRO.update(mode=m), client.post("/api/token-refresh", headers=basic("senha-de-antigamente")).status_code != 403][1]
+    for m in access.MODES))
 Config.HIDRO["mode"] = "pago"
 r = publish()
 check("sem pagar: 402 que diz o preço e onde pagar", r.status_code == 402 and "50 hidroreais" in r.json()["error"]
@@ -772,10 +775,6 @@ ask = lambda h=None: client.post("/api/alt-suggest", files={"image": ("f.png", P
 main.ALT_PER_DAY = 3
 check("teto por dia pra todo mundo", [ask() for _ in range(5)] == [200, 200, 200, 429, 429])
 check("menos pra quem cuida", ask(basic(ADMIN)) == 200)
-import tokens  # noqa: E402
-tokens.ENV_PATH = TMP / "nada" / ".env"
-tokens.ENV_PATH.parent.mkdir()
-tokens.ENV_PATH.write_text("")
 tokens._write_env = lambda k, v: 1 / 0
 r = client.post("/api/token-refresh")
 check("renovar sem conseguir guardar é falha (o job fica vermelho)", r.status_code == 502 and r.json()["persist_error"], r.text)
