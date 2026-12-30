@@ -171,6 +171,13 @@ def rpc(method: str, *params):
     raise Trouble(SILENT, sure=refused)
 
 
+def _dimdim(path: str):
+    try:
+        return _json(setting("api") + path)
+    except Trouble as exc:
+        raise Trouble("O dimdim não respondeu. Tente de novo em instantes.") from exc
+
+
 def _word(value) -> bytes:
     """Um campo de 32 bytes, do jeito dos contratos."""
     if isinstance(value, int):
@@ -196,9 +203,9 @@ _checked = 0.0
 def check() -> None:
     """Dá pra cobrar AGORA? Confere na rede e no dimdim; levanta Closed com o motivo.
 
-    O separador de domínio prova de uma vez o endereço, a rede, o nome e a versão da moeda. A
-    conta do sabiá tem que estar no dimdim: sem isso ele não entrega as moedas dela, e receber
-    sem poder devolver não vale."""
+    O separador de domínio prova de uma vez o endereço, a rede, o nome e a versão da moeda. O
+    dimdim tem que ser o da mesma rede, e a conta do sabiá tem que estar nele: sem isso ele não
+    entrega as moedas dela, e receber sem poder devolver não vale."""
     global _checked
     missing = problem()
     if missing:
@@ -210,6 +217,9 @@ def check() -> None:
             raise Closed("Publicar está fechado: a moeda configurada não confere com a da rede.")
         if int.from_bytes(_call(setting("memos"), "MAX_LENGTH()"), "big") < 40:
             raise Closed("Publicar está fechado: o contrato de recados não é o configurado.")
+        about = _dimdim("/config")
+        if not isinstance(about, dict) or about.get("chainId") != setting("chain"):
+            raise Closed("Publicar está fechado: o dimdim configurado (api) é de outra rede.")
         if not member(account()):
             raise Closed("Publicar está fechado: a conta do sabiá ainda não está no dimdim.")
     except Trouble as exc:
@@ -225,10 +235,7 @@ def members() -> List[dict]:
     """Quem está no dimdim: [{address, name, wallets}], relido a cada minuto."""
     global _people
     if time.monotonic() - _people[0] > 60 or not _people[1]:
-        try:
-            got = _json(setting("api") + "/directory")
-        except Trouble as exc:
-            raise Trouble("O dimdim não respondeu. Tente de novo em instantes.") from exc
+        got = _dimdim("/directory")
         if not isinstance(got, list):
             raise Trouble("O dimdim não mostrou a lista de pessoas. Tente de novo em instantes.")
         _people = (time.monotonic(), [

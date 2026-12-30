@@ -86,6 +86,7 @@ class World:
         self.relayed: list = []
         self.asked = self.looks = 0
         self.wrong_token = False
+        self.other_dimdim = False     # o endereço do dimdim é o de outra rede
         self.hidden = 0               # blocos mais novos que o nó anuncia mas ainda não mostra
         self.count = itertools.count(1)
 
@@ -114,9 +115,11 @@ class World:
         if url.endswith("/relay/transfer"):
             real_sleep(0.02)          # dá tempo de os outros toques se cruzarem com este
         with self.lock:
-            if url.endswith("/directory"):
+            if url.endswith(("/directory", "/config")):
                 if self.dimdim_down:
                     raise coin.Trouble("não respondeu")
+                if url.endswith("/config"):
+                    return {"chainId": 1 if self.other_dimdim else coin.setting("chain")}
                 return json.loads(json.dumps(self.members))
             if url.endswith("/relay/transfer"):
                 return self._relay(body)

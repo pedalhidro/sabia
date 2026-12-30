@@ -210,6 +210,15 @@ world.wrong_token = True
 r = client.get("/api/order", headers={"X-Order": secret()})
 check("moeda que não confere com a rede: não mostra como pagar", r.status_code == 409 and "não confere" in r.text, r.text)
 world.wrong_token = False
+world.other_dimdim = True
+forget()
+r = client.get("/api/order", headers={"X-Order": secret()})
+check("dimdim de outra rede (trocaram a rede e esqueceram a api): não recebe", r.status_code == 409 and "outra rede" in r.text, r.text)
+world.other_dimdim, world.dimdim_down = False, True
+forget()
+r = client.get("/api/order", headers={"X-Order": secret()})
+check("dimdim fora do ar: não recebe, e diz por quê", r.status_code == 409 and "O dimdim não respondeu" in r.text, r.text)
+world.dimdim_down = False
 members, world.members = world.members, world.members[1:]
 forget()
 r = client.get("/api/order", headers={"X-Order": secret()})
