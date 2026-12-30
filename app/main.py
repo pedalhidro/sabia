@@ -10,6 +10,8 @@ Then open:     http://localhost:8080
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
 import re
 import time
@@ -111,13 +113,31 @@ app.mount("/uploads", StaticFiles(directory=str(Config.LOCAL_UPLOAD_DIR)), name=
 app.mount("/static", StaticFiles(directory=str(APP_DIR / "static")), name="static")
 
 
+def _page_policy() -> str:
+    """O que o navegador deixa a página fazer (Content-Security-Policy): rodar só os scripts que vieram
+    com ela e conversar só com estes endereços. Um nome ou um recado com código escondido não roda, e
+    o segredo de um pedido e a senha de quem cuida não têm pra onde sair."""
+    page = (APP_DIR / "static" / "composer.html").read_text(encoding="utf-8")
+    own = " ".join(f"'sha256-{base64.b64encode(hashlib.sha256(code.encode()).digest()).decode()}'"
+                   for code in re.findall(r"<script>(.*?)</script>", page, re.S))
+    return (f"default-src 'none'; script-src 'self' {own}; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' https: data: blob:; media-src 'self' https: blob:; "
+            "connect-src 'self' https://atencao.pedalhidrografi.co "          # contagem de uso, créditos
+            "https://amora.pedalhidrografi.co https://storage.googleapis.com; "   # a arte que vem do amora
+            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+
+
+PAGE_POLICY = _page_policy()
+
+
 # O Worker da Cloudflare em sabia.pedalhidrografi.co reescreve "/" →
 # "/index.html" (convenção dos subdomínios estáticos), então as DUAS rotas
 # precisam existir — sem o alias, a home pública responde 404.
 @app.get("/")
 @app.get("/index.html")
 def index() -> FileResponse:
-    return FileResponse(str(APP_DIR / "static" / "composer.html"))
+    return FileResponse(str(APP_DIR / "static" / "composer.html"),
+                        headers={"Content-Security-Policy": PAGE_POLICY})
 
 
 @app.get("/api/config")

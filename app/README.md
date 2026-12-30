@@ -165,7 +165,7 @@ Roda local (dry-run) e no **Cloud Run + Cloud Storage**.
 
 `static/atencao.js`, `static/creditos.js` e `static/creditos.css` são **cópias**
 de `pedalhidro/atencao/client/`: mude lá e copie pra cá sem editar. Ao copiar,
-atualize o `?v=` (8 primeiros dígitos do sha1 do arquivo) no `composer.html`.
+atualize o `?v=` (8 primeiros dígitos do sha256 do arquivo; o `test_orders.py` confere) no `composer.html`.
 
 - **Contagem de uso** (`atencao.js`): tempo de composição e posts que saíram,
   em totais por dia, sem identificar ninguém.

@@ -9,6 +9,7 @@ duas vezes, nada sai sem estar pago, e na dúvida a porta fica fechada.
 from __future__ import annotations
 
 import base64
+import hashlib
 import itertools
 import json
 import re
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from fakes import (ADMIN, ANA, ANA_WALLET, BIA, BOT, CAU, DEO, EVA, FIA, GIL, KEY, NET, OUT, SABIA, STRANGER,
                    TMP, channels, coin, forget, person, real_sleep, slow, tokens, world)
@@ -784,6 +786,22 @@ check("menos pra quem cuida", ask(basic(ADMIN)) == 200)
 tokens._write_env = lambda k, v: 1 / 0
 r = client.post("/api/token-refresh")
 check("renovar sem conseguir guardar é falha (o job fica vermelho)", r.status_code == 502 and r.json()["persist_error"], r.text)
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+print("\n14) a página")
+r = client.get("/")
+page, policy = r.text, r.headers["content-security-policy"]
+own = re.findall(r"<script>(.*?)</script>", page, re.S)
+check("a política do navegador aceita os scripts da página, e só eles", own and all(
+    base64.b64encode(hashlib.sha256(c.encode()).digest()).decode() in policy for c in own)
+      and "unsafe" not in policy.split("script-src")[1].split(";")[0], policy)
+STATIC = Path(main.APP_DIR) / "static"
+mine = {f.name: f.read_text(encoding="utf-8") for f in STATIC.iterdir() if f.suffix in (".html", ".js")}
+check("nenhum onclick= escrito no HTML (a política não deixaria rodar)",
+      not [(n, m) for n, t in mine.items() for m in re.findall(r"<[a-z]+[^<>]*\son[a-z]+=[\"'`]", t)])
+asked = re.findall(r'"/static/([^"?]+)([^"]*)"', page)
+check("cada arquivo vem com a versão certa (senão o navegador fica com o velho)", asked and all(
+    v == "?v=" + hashlib.sha256((STATIC / n).read_bytes()).hexdigest()[:8] for n, v in asked), asked)
 
 print("\n" + ("TUDO PASSOU" if not FAILURES else f"{len(FAILURES)} FALHAS: {FAILURES}"))
 sys.exit(1 if FAILURES else 0)

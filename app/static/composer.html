@@ -360,7 +360,7 @@
   </div>
 </div>
 
-<script src="/static/atencao.js?v=f222d88e"></script>
+<script src="/static/atencao.js?v=10527e7a"></script>
 <script src="/static/creditos.js?v=158a0f9f"></script>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -2145,12 +2145,16 @@ function render(){
     const tags = parseHandles($("tagged").value);
     let html = `<img src="${urls[idx]}" alt="">`;
     if(urls.length > 1){
-      html += `<button class="nav prev" onclick="step(-1)">‹</button>`;
-      html += `<button class="nav next" onclick="step(1)">›</button>`;
+      html += `<button class="nav prev">‹</button>`;
+      html += `<button class="nav next">›</button>`;
       html += `<div class="counter">${idx+1}/${urls.length}</div>`;
     }
     if(tags.length) html += `<div class="tagbadge">👤 ${tags.map(t=>"@"+t).join(", ")}</div>`;
     frame.innerHTML = html;
+    if(urls.length > 1){
+      frame.querySelector(".prev").onclick = () => step(-1);
+      frame.querySelector(".next").onclick = () => step(1);
+    }
     dots.innerHTML = urls.map((_,i)=>`<span class="dot ${i===idx?'on':''}"></span>`).join("");
   }
 
