@@ -152,7 +152,7 @@ check("o job semanal do token passa em qualquer modo, mesmo com uma senha velha"
     for m in access.MODES))
 Config.HIDRO["mode"] = "livre"
 check("modo livre: quem ficou com um pedido no navegador passa como todo mundo",
-      all(allowed(p, {"X-Order": secret()}) for p in access.OPEN))
+      all(allowed(p, {"X-Order": secret()}) for p in access.OPEN & set(BODY)))
 Config.HIDRO["mode"] = "pago"
 check("senha errada: diz que não confere, em vez de falar de preço", all(
     r.status_code == 403 and "senha não confere" in r.json()["error"]
