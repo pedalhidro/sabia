@@ -139,9 +139,10 @@ conferir() {
   [ -n "$account" ] || die "o sabiá não abriu os pagamentos: $(json 'd.get("error")' <<<"$said")"
   echo "✓ conta do sabiá: $account, com $(json 'd["balance"]' <<<"$said") hidroreais"
 
-  who="$(curl -sS "$api/directory" | json "[m.get('name') or 'sem nome' for m in d if m['address'].lower() == '$account'.lower()]" || true)"
+  who="$(curl -sS "$api/directory" | json "[m.get('name') or '' for m in d if m['address'].lower() == '$account'.lower()]" || true)"
   case "$who" in
     "[]"|"") echo "✗ ela ainda não está no dimdim ($api): cadastre antes de cobrar" ;;
+    "['']") echo "✗ está no dimdim, mas sem nome: quem for pagar vê só o endereço (app/README.md, \"Ligar a cobrança\")" ;;
     *) echo "✓ está no dimdim: $who" ;;
   esac
 
