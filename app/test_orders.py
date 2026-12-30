@@ -150,7 +150,13 @@ except orders.Refused:
 check("o job semanal do token passa em qualquer modo, mesmo com uma senha velha", all(
     [Config.HIDRO.update(mode=m), client.post("/api/token-refresh", headers=basic("senha-de-antigamente")).status_code != 403][1]
     for m in access.MODES))
+Config.HIDRO["mode"] = "livre"
+check("modo livre: quem ficou com um pedido no navegador passa como todo mundo",
+      all(allowed(p, {"X-Order": secret()}) for p in access.OPEN))
 Config.HIDRO["mode"] = "pago"
+check("senha errada: diz que não confere, em vez de falar de preço", all(
+    r.status_code == 403 and "senha não confere" in r.json()["error"]
+    for r in (publish(basic("x" * 20)), client.get("/api/whoami", headers=basic("x" * 20)))))
 r = publish()
 check("sem pagar: 402 que diz o preço e onde pagar", r.status_code == 402 and "50 hidroreais" in r.json()["error"]
       and "sabia.pedalhidrografi.co" in r.json()["error"], r.text)
