@@ -212,6 +212,7 @@
 <!-- depois do <style> de propósito: no empate de especificidade (input[type=text] da
      página × .creditos-dialog input) quem vem por último ganha, e tem que ser o diálogo -->
 <link rel="stylesheet" href="/static/creditos.css?v=5c7f2383">
+<link rel="stylesheet" href="/static/pedido.css?v=4b7dddf4">
 </head>
 <body>
 <div class="page">
@@ -220,11 +221,15 @@
     <!-- saldo dos créditos públicos: o creditos.js põe aqui o botão "🪙 restam R$ …" -->
     <span class="saldo" id="saldo"></span>
   </div>
+  <!-- quem publica e em que pé está o anúncio (pedido.js); escondida no modo livre -->
+  <div class="faixa" id="faixa" hidden>
+    <span id="faixaTexto" role="status" aria-live="polite"></span><span id="faixaBotoes"></span>
+  </div>
   <!-- Aviso do IG_MANAGE_TOKEN (apagar) — preenchido no bootstrap quando o token
        morreu ou não enxerga mais os posts (renovação manual). -->
   <div id="tokenWarn" style="display:none;background:#fff7ed;border:1px solid #fdba74;
        color:#9a3412;border-radius:8px;padding:10px 12px;margin:0 0 12px;font-size:14px"></div>
-  <div class="intro">
+  <div class="intro" id="intro">
     Comece pela aba <b>🌐 Universal</b>: escreva os blocos de texto (o bloco N
     entra só nos canais em que cabe), escolha até 20 imagens e <b>derive</b> —
     a app preenche cada aba com o texto cortado na escada e as imagens
@@ -271,17 +276,17 @@
         <label>Local de encontro</label>
         <input type="text" id="location_name" placeholder="Nome (ex.: Praça dos Arcos)" />
         <div class="row" style="margin-top:8px">
-          <input type="text" id="location_id" placeholder="IG location id (ex.: 2094742)" />
-          <input type="text" id="location_url" placeholder="URL da localização (opcional)" />
+          <input type="text" class="so-direto" id="location_id" placeholder="IG location id (ex.: 2094742)" />
+          <input type="text" class="so-direto" id="location_url" placeholder="URL da localização (opcional)" />
         </div>
 
-        <div class="toggle">
+        <div class="toggle so-direto">
           <label class="switch" style="margin:0">
             <input type="checkbox" id="is_posted" checked /><span class="slider"></span>
           </label>
           <span id="postedLabel">Publicar no Instagram</span>
         </div>
-        <div class="hint">Desligado = salvar como rascunho (ph:isPosted false), sem postar.</div>
+        <div class="hint porque">Desligado = salvar como rascunho (ph:isPosted false), sem postar.</div>
 
         <button class="publish" id="go">Publicar</button>
         <div class="confirm" id="confirmBar">
@@ -320,6 +325,7 @@
       <div id="chPreview" style="display:none"></div>
     </div>
   </div>
+  <p class="cuido" id="cuido" hidden><button type="button">Cuido do sabiá</button></p>
 </div>
 
 <!-- ── ajustador de imagens: corta/preenche/estica pra proporção do canal ── -->
@@ -362,7 +368,15 @@
 
 <script src="/static/atencao.js?v=10527e7a"></script>
 <script src="/static/creditos.js?v=158a0f9f"></script>
+<script src="/static/qrcode.js?v=18ae399f" defer></script>
+<script src="/static/rascunho.js?v=0527da44"></script>
+<script src="/static/pedido.js?v=6ad67f96"></script>
 <script>
+// Sem o pedido.js (não chegou, ou o navegador é antigo demais pra ele) o modo livre segue como sempre; nos
+// outros a página avisa (o que falta, no bootstrap).
+if (typeof Pedido === "undefined") window.Pedido = {
+  semScript: true, direto: () => true, usa: () => true, rotulo: () => "Publicar", podeApagar: () => true,
+  deQuemCuida: () => ({}), comeca: async () => {}, segue(){}, semResposta(){}, mudou(){} };
 const $ = (id) => document.getElementById(id);
 const MAX = 2150;
 
@@ -412,6 +426,10 @@ const DERIVED = {};               // canal → IRI do ph:UniversalPost de origem
 // Matriz já gravada que está no editor (carregada da lista ou recém-registrada):
 // se nada mudou desde então, derivar/postar REUSA o IRI em vez de gravar outra.
 let UNI_SAVED = null;             // {iri, sig, files}
+// Quem publica com pedido: o que a aba universal pôs por último na de cada rede, {rede: {t, i}}, o texto e
+// as imagens em poucas letras. É assim que as abas a acompanham sem perder o que foi mudado nelas à mão
+// (Pedido.segue).
+let UNI_TABS = {};
 let cur = "universal";
 let DRY = true;                   // de /api/config
 let CFG = { channels: {}, media: {} };
@@ -448,12 +466,12 @@ function tierLabel(tier){
 async function respJson(r){
   const t = await r.text();
   try { return JSON.parse(t); }
-  catch { return { ok:false, error:`HTTP ${r.status} — resposta não-JSON do servidor (${t.replace(/<[^>]*>/g," ").trim().slice(0,140)}…)` }; }
+  catch { return { ok:false, mudo:true, error:`HTTP ${r.status} — resposta não-JSON do servidor (${t.replace(/<[^>]*>/g," ").trim().slice(0,140)}…)` }; }
 }
 function parseHandles(s){ return (s||"").split(/[\s,]+/).map(h=>h.replace(/^@/,"")).filter(Boolean); }
 function escapeHtml(s){ return (s||"").replace(/[&<>"]/g, m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[m])); }
-// Os atributos de um link pra fora. Só http(s): um "javascript:" no registro não vira link.
-function linkOut(u){ return /^https?:\/\//i.test(u||"") ? `href="${escapeHtml(u)}" target="_blank" rel="noopener"` : ""; }
+// Link que veio de fora: só http(s), escapado. "" = não serve.
+function safeHref(u){ return /^https?:\/\//i.test(u || "") ? escapeHtml(u) : ""; }
 function linkify(text){
   return escapeHtml(text)
     .replace(/(^|\s)@([A-Za-z0-9._]+)/g, '$1<a href="#">@$2</a>')
@@ -492,6 +510,7 @@ function refreshDots(){
 }
 function setTab(k){
   cur = k;
+  Pedido.segue(k);
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("on", b.dataset.ch === k));
   document.querySelectorAll(".pane").forEach(p => p.classList.toggle("on", p.dataset.ch === k));
   $("igCard").style.display = k === "instagram" ? "" : "none";
@@ -502,17 +521,18 @@ function setTab(k){
 // ── aba universal: a matriz do cross-post ────────────────────────────────────
 function buildUniversalPane(){
   const ladder = uniLadder();
+  // quem publica com pedido escreve um texto só (uniText)
   const blocksHtml = ladder.map((t, i) => `
-    <label>Bloco ${i + 1} — ${tierLabel(t)}
+    <label${i ? ' class="so-direto"' : ""}>Bloco ${i + 1} — ${tierLabel(t)}
       <span class="count" id="f-universal-b${i + 1}count">0 / ${t.budget}</span></label>
-    <textarea id="f-universal-b${i + 1}" style="min-height:${i < 2 ? 90 : 60}px"
+    <textarea${i ? ' class="so-direto"' : ""} id="f-universal-b${i + 1}" style="min-height:${i < 2 ? 90 : 60}px"
       placeholder="soma dos blocos 1–${i + 1} ≤ ${t.limit} caracteres"></textarea>`).join("");
 
   const sec = document.createElement("section");
   sec.className = "pane";
   sec.dataset.ch = "universal";
   sec.innerHTML = `
-    <div class="target">→ matriz do cross-post: escreva UMA vez, derive pra todas as abas.
+    <div class="target" id="f-universal-diz">→ matriz do cross-post: escreva UMA vez, derive pra todas as abas.
       Os blocos são emendados em sequência (sem separador automático) — o bloco N
       só entra nos canais em que a soma 1..N cabe.</div>
     <label>Título (Reddit/e-mail) <span class="count" id="f-universal-titlecount">0 / 255</span></label>
@@ -531,14 +551,14 @@ function buildUniversalPane(){
         <button class="btn-confirm" id="f-universal-yes">Sim, postar em todas</button>
       </div>
     </div>
-    <button class="publish" id="f-universal-go" style="margin-top:10px">🌐 Registrar e derivar pra todas as abas</button>
-    <div class="hint">📣 deriva e já publica nas redes configuradas (Instagram, WhatsApp, Telegram,
+    <button class="publish so-direto" id="f-universal-go" style="margin-top:10px">🌐 Registrar e derivar pra todas as abas</button>
+    <div class="hint" id="f-universal-porque">📣 deriva e já publica nas redes configuradas (Instagram, WhatsApp, Telegram,
       Mastodon, Reddit — e-mail e Agenda ficam de fora). 🌐 só grava o ph:UniversalPost e
       preenche as abas — revise cada canal e publique um a um (cada anúncio sai com
       prov:wasDerivedFrom).</div>
     <div id="f-universal-result"></div>
-    <label>Posts universais já registrados</label>
-    <div class="recent" id="f-universal-recent"><div class="recent-empty">Carregando…</div></div>`;
+    <label class="so-direto">Posts universais já registrados</label>
+    <div class="recent so-direto" id="f-universal-recent"><div class="recent-empty">Carregando…</div></div>`;
   $("panesHost").appendChild(sec);
 
   $("f-universal-title").addEventListener("input", uniUpdate);
@@ -555,17 +575,33 @@ function buildUniversalPane(){
 }
 
 function uniBlocks(){
-  const blocks = uniLadder().map((_, i) => $(`f-universal-b${i + 1}`).value);
+  const blocks = (Pedido.direto() ? uniLadder() : [1]).map((_, i) => $(`f-universal-b${i + 1}`).value);
   while (blocks.length && !blocks[blocks.length - 1].trim()) blocks.pop();
   return blocks;
+}
+// O começo de um texto que cabe no limite, cortado num fim de frase.
+const comeco = (text, limit) => (splitLadder(text, [{ budget: limit }, { budget: Infinity }])[0] || "").trim();
+// O texto que a aba de um canal recebe: os blocos que cabem nele; de quem publica com pedido, que escreve um
+// texto só, o começo.
+function uniText(k){
+  const limit = chMaxText(k);
+  if (!Pedido.direto()) return comeco(uniBlocks()[0], limit);
+  let text = "";
+  for (const b of uniBlocks()){ if (text.length + b.length > limit) break; text += b; }
+  return text;
+}
+// Põe um texto corrido na aba universal.
+function uniPoe(text){
+  const blocks = Pedido.direto() ? splitLadder(text, uniLadder()) : [text];
+  uniLadder().forEach((_, i) => $(`f-universal-b${i + 1}`).value = blocks[i] || "");
 }
 
 function uniUpdate(){
   const ladder = uniLadder();
   ladder.forEach((t, i) => {
     const v = $(`f-universal-b${i + 1}`).value, c = $(`f-universal-b${i + 1}count`);
-    c.textContent = `${v.length} / ${t.budget}`;
-    c.classList.toggle("over", v.length > t.budget);
+    c.textContent = Pedido.direto() ? `${v.length} / ${t.budget}` : v.length;
+    c.classList.toggle("over", Pedido.direto() && v.length > t.budget);
   });
   const t = $("f-universal-title").value, tc = $("f-universal-titlecount");
   tc.textContent = `${t.length} / 255`;
@@ -586,24 +622,29 @@ function cropToRatio(file, ratio, hint){
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(img.src);
-      const r = ratio || (img.naturalWidth / img.naturalHeight);
-      const W = 1080, H = Math.round(1080 / r);
       const cv = document.createElement("canvas");
-      cv.width = W; cv.height = H;
-      const ctx = cv.getContext("2d");
-      const rot = (hint && hint.rot) || 0;
-      if (hint && hint.mode === "fill"){
-        drawFill(ctx, img, img.naturalWidth, img.naturalHeight, W, H, rot);
-      } else {
-        const off = (hint && hint.offs && hint.offs[rk(ratio)]) || { ox: 0.5, oy: 0.5 };
-        drawCover(ctx, img, img.naturalWidth, img.naturalHeight, W, H,
-                  off.ox, off.oy, rot, off.z || 1);
-      }
-      cv.toBlob(b => res(b
-        ? new File([b], file.name.replace(/\.[^.]+$/, "")
-                   + (ratio ? `-${ratioLabel(ratio).replace(":", "x")}` : "") + ".jpg",
-                   { type: "image/jpeg" })
-        : file), "image/jpeg", 0.92);
+      const pronto = f => { cv.width = cv.height = 0; res(f); };     // o iPhone tem pouca memória pra canvas
+      try {
+        const r = ratio || (img.naturalWidth / img.naturalHeight);
+        const W = 1080, H = Math.round(1080 / r);
+        cv.width = W; cv.height = H;
+        const ctx = cv.getContext("2d");
+        // JPEG não tem transparência: sem um fundo, o que é transparente sai preto
+        if (!Pedido.direto()){ ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, H); }
+        const rot = (hint && hint.rot) || 0;
+        if (hint && hint.mode === "fill"){
+          drawFill(ctx, img, img.naturalWidth, img.naturalHeight, W, H, rot);
+        } else {
+          const off = (hint && hint.offs && hint.offs[rk(ratio)]) || { ox: 0.5, oy: 0.5 };
+          drawCover(ctx, img, img.naturalWidth, img.naturalHeight, W, H,
+                    off.ox, off.oy, rot, off.z || 1);
+        }
+        cv.toBlob(b => pronto(b
+          ? new File([b], file.name.replace(/\.[^.]+$/, "")
+                     + (ratio ? `-${ratioLabel(ratio).replace(":", "x")}` : "") + ".jpg",
+                     { type: "image/jpeg" })
+          : file), "image/jpeg", 0.92);
+      } catch (e) { console.error(e); pronto(file); }       // sem memória, vai o arquivo como está
     };
     img.onerror = () => res(file);
     img.src = URL.createObjectURL(file);
@@ -613,9 +654,9 @@ function cropToRatio(file, ratio, hint){
 // Erro de validação dos blocos/título da matriz (ou "" se ok).
 function uniCheck(){
   const ladder = uniLadder(), blocks = uniBlocks();
-  if (!blocks.length || !blocks[0].trim()) return "Escreva o bloco 1 — é o que entra em todos os canais.";
+  if (!blocks.length || !blocks[0].trim()) return Pedido.direto() ? "Escreva o bloco 1 — é o que entra em todos os canais." : "Escreva o texto do anúncio.";
   if (blocks.some(b => !b.trim())) return "Preencha os blocos em sequência, sem pular.";
-  for (let i = 0; i < blocks.length; i++)
+  for (let i = 0; i < blocks.length && Pedido.direto(); i++)
     if (blocks[i].length > ladder[i].budget) return `Bloco ${i + 1} excede ${ladder[i].budget} caracteres.`;
   if ($("f-universal-title").value.trim().length > 255) return "Título excede 255 caracteres.";
   return "";
@@ -707,7 +748,9 @@ function splitLadder(text, ladder){
 async function importFromAmora(){
   const p = readAmoraPrefill();
   if (!p) return;
-  history.replaceState(null, "", location.pathname + location.search);   // recarregar não reimporta
+  // recarregar não reimporta; mas quem publica com pedido pode recarregar no meio, e aí começa de novo
+  const chegou = () => history.replaceState(null, "", location.pathname + location.search);
+  if (Pedido.direto()) chegou();
   setTab("universal");
   const res = $("f-universal-result");
   res.className = "result"; res.textContent = "Recebendo o anúncio do amora…";
@@ -721,12 +764,11 @@ async function importFromAmora(){
       const b = await r.blob();
       const ext = (b.type.split("/")[1] || "jpg").replace("jpeg", "jpg");
       imgs.push(new File([b], `amora-${i + 1}.${ext}`, { type: b.type || "image/jpeg" }));
-      alts.push(String(im.alt || ""));
+      alts.push(Pedido.direto() ? String(im.alt || "") : comeco(String(im.alt || ""), 500));
     } catch (e){ imgErr = e.message; }
   }
   $("f-universal-title").value = String(p.title || "").slice(0, 255);
-  const blocks = splitLadder(String(p.text || ""), uniLadder());
-  uniLadder().forEach((_, i) => $(`f-universal-b${i + 1}`).value = blocks[i] || "");
+  uniPoe(String(p.text || ""));
   UNI.urls.forEach(u => u && URL.revokeObjectURL(u));
   UNI.files.splice(0, UNI.files.length, ...imgs);
   UNI.urls.splice(0, UNI.urls.length, ...imgs.map(f => URL.createObjectURL(f)));
@@ -748,8 +790,9 @@ async function importFromAmora(){
   } else {
     res.className = "result ok";
     res.textContent = `📥 Anúncio do amora carregado${imgs.length ? " com a arte" : ""}`
-      + `${ev.start ? " (o evento está na aba Agenda)" : ""}. Confira e use 🌐 ou 📣 pra publicar.`;
+      + `${ev.start ? " (o evento está na aba Agenda)" : ""}. Confira e ${Pedido.direto() ? "use 🌐 ou 📣 pra publicar" : "toque em 📣 Publicar"}.`;
   }
+  chegou();
 }
 
 async function deriveUniversal(){
@@ -774,9 +817,9 @@ async function deriveUniversal(){
     blocks.forEach(b => fd.append("blocks", b));
     UNI.files.forEach(f => fd.append("images", f));
     UNI.files.forEach((_, i) => fd.append("alts", UNI.alts[i] || ""));
-    try { j = await respJson(await fetch("/api/publish", { method: "POST", body: fd })); }
+    try { j = await respJson(await fetch("/api/publish", { method: "POST", headers: Pedido.deQuemCuida(), body: fd })); }
     catch (e){ btn.disabled = false; err("Falha de rede: " + e); return null; }
-    if (!j.ok){ btn.disabled = false; err("Erro: " + j.error); return null; }
+    if (!j.ok){ btn.disabled = false; err("Erro: " + j.error); if (j.unpaid) Pedido.mudou(); return null; }
     uniMarkSaved(j.iri);
   }
 
@@ -784,9 +827,7 @@ async function deriveUniversal(){
   res.textContent = "Encaixando imagens e preenchendo as abas…";
   const fallbackTitle = (title || blocks[0].split("\n")[0]).trim();
   for (const k of allPub()){
-    const limit = chMaxText(k);
-    let text = "";
-    for (const b of blocks){ if (text.length + b.length > limit) break; text += b; }
+    const text = uniText(k);
     DERIVED[k] = j.iri;
     if (k === "instagram"){
       $("caption").value = text;
@@ -842,6 +883,7 @@ function askPostAll(){
   const res = $("f-universal-result");
   const e = uniCheck();
   if (e){ res.className = "result err"; res.textContent = e; return; }
+  if (!Pedido.direto()) return Pedido.tudo();
   const targets = socialTargets();
   if (!targets.length){
     res.className = "result err";
@@ -970,11 +1012,11 @@ function buildPane(k){
       <label>Local de encontro (opcional)</label>
       <input type="text" id="f-${k}-place" placeholder="ex.: Praça da Nascente, Vila Madalena" />`);
   if (c.hasTo)
-    parts.push(`<label>${c.toLabel}</label>
-      <input type="text" id="f-${k}-to" placeholder="${escapeHtml(st.target || "")}" />`);
+    parts.push(`<label class="so-direto">${c.toLabel}</label>
+      <input type="text" class="so-direto" id="f-${k}-to" placeholder="${escapeHtml(st.target || "")}" />`);
   if (c.hasSub)
-    parts.push(`<label>Subreddit</label>
-      <input type="text" id="f-${k}-sub" placeholder="${escapeHtml(st.target || "r/…")}" />`);
+    parts.push(`<label class="so-direto">Subreddit</label>
+      <input type="text" class="so-direto" id="f-${k}-sub" placeholder="${escapeHtml(st.target || "r/…")}" />`);
   if (c.video){
     const specs = [];
     if (media.video_formats && media.video_formats.length)
@@ -1000,13 +1042,13 @@ function buildPane(k){
       <div class="altlist" id="f-${k}-alts"></div>
       <div class="copyrow"><button id="adjust-${k}">✂️ Ajustar proporção das imagens</button></div>`);
   }
-  parts.push(`<div class="toggle">
+  parts.push(`<div class="toggle so-direto">
       <label class="switch" style="margin:0">
         <input type="checkbox" id="f-${k}-posted" checked /><span class="slider"></span>
       </label>
       <span id="f-${k}-postedlabel">Publicar no ${c.label}</span>
     </div>
-    <div class="hint">Desligado = salvar como rascunho (ph:isPosted false), sem enviar.</div>
+    <div class="hint porque">Desligado = salvar como rascunho (ph:isPosted false), sem enviar.</div>
     <button class="publish" id="f-${k}-go">Publicar</button>
     <div class="confirm" id="f-${k}-confirm">
       ⚠️ Isso vai publicar <b>AO VIVO</b> no ${c.label}. Tem certeza?
@@ -1053,6 +1095,7 @@ function wirePane(k){
   $(`copy-${k}`).addEventListener("click", () => copyAcross(k));
   $(`f-${k}-go`).addEventListener("click", () => {
     if (!chValidate(k)) return;
+    if (!Pedido.direto()) return Pedido.rede(k);
     const live = posted.checked && !DRY;
     if (live) $(`f-${k}-confirm`).classList.add("show");
     else chSend(k, false);
@@ -1063,11 +1106,16 @@ function wirePane(k){
   });
 }
 
+// Quem publica com pedido só lê quantas são: o que a rede não aceita é acertado na
+// escolha (Pedido.poeImagens).
+const quantas = n => Pedido.direto() ? `${n} imagem(ns)` : n === 1 ? "1 imagem" : `${n} imagens`;
+
 // Confere as imagens contra a espec. do shape (formato, bytes, proporção) e
 // escreve avisos no hint — o servidor barra de verdade, aqui é orientação.
 function mediaHints(k){
   const media = CFG.media[k] || {}, hint = $(`f-${k}-imghint`);
   if (!hint) return;
+  if (!Pedido.direto()) return void (hint.textContent = quantas(ST[k].files.length));
   const warns = [];
   ST[k].files.forEach((f, i) => {
     if (ST[k].hints[i]) return;   // com enquadramento, sai JPEG 1080px do export
@@ -1146,31 +1194,43 @@ function chUpdate(k){
   }
   const posted = $(`f-${k}-posted`).checked;
   $(`f-${k}-postedlabel`).textContent = posted ? `Publicar no ${c.label}` : "Salvar rascunho";
-  $(`f-${k}-go`).textContent = posted ? "Publicar" : "Salvar rascunho";
+  $(`f-${k}-go`).textContent = posted ? Pedido.rotulo(k) : "Salvar rascunho";
   if (cur === k) chRender(k);
 }
 
-function chValidate(k){
-  const c = CH[k], res = $(`f-${k}-result`);
-  const text = $(`f-${k}-text`).value.trim();
-  const err = (m) => { res.className = "result err"; res.textContent = m; return false; };
-  if (c.video && !ST[k].files.length) return err("Escolha o vídeo do Reel.");
+const chResult = k => $(k === "instagram" ? "result" : `f-${k}-result`);
+// O que impede o anúncio de ir pra uma rede: {msg, at: id do campo pra arrumar}, ou null.
+function chProblem(k){
+  const bad = (at, msg) => ({ at, msg });
+  if (k === "instagram"){
+    if (files.length === 0) return bad("images", "Selecione ao menos uma imagem.");
+    if ($("caption").value.length > MAX) return bad("caption", "Legenda excede 2150 caracteres.");
+    return null;
+  }
+  const c = CH[k], id = f => `f-${k}-${f}`;
+  const text = $(id("text")).value.trim();
+  if (c.video && !ST[k].files.length) return bad(id("images"), "Escolha o vídeo do Reel.");
   if (k === "mastodon" && ST[k].files.length &&
       ST[k].files.some((_, i) => !(ST[k].alts[i] || "").trim()))
-    return err("O ursal.zone exige texto alternativo em TODAS as imagens do toot.");
-  if (c.hasEvent && !$(`f-${k}-start`).value) return err("Falta a data/hora de início do evento.");
-  if (c.hasEvent && $(`f-${k}-end`).value && $(`f-${k}-end`).value <= $(`f-${k}-start`).value)
-    return err("O fim do evento precisa ser depois do início.");
-  if (c.hasTitle && !$(`f-${k}-title`).value.trim()) return err(`Falta o ${c.titleLabel.toLowerCase()}.`);
-  if ((c.needsText !== false) && !text) return err("Escreva a mensagem.");
-  if (text.length > c.maxText) return err(`Texto excede ${c.maxText} caracteres.`);
-  if (c.hasTitle && $(`f-${k}-title`).value.length > c.maxTitle) return err(`Título excede ${c.maxTitle} caracteres.`);
-  return true;
+    return bad(id("alts"), "O ursal.zone exige texto alternativo em TODAS as imagens do toot.");
+  if (c.hasEvent && !$(id("start")).value) return bad(id("start"), "Falta a data/hora de início do evento.");
+  if (c.hasEvent && $(id("end")).value && $(id("end")).value <= $(id("start")).value)
+    return bad(id("end"), "O fim do evento precisa ser depois do início.");
+  if (c.hasTitle && !$(id("title")).value.trim()) return bad(id("title"), `Falta o ${c.titleLabel.toLowerCase()}.`);
+  if ((c.needsText !== false) && !text) return bad(id("text"), "Escreva a mensagem.");
+  if (text.length > c.maxText) return bad(id("text"), `Texto excede ${c.maxText} caracteres.`);
+  if (c.hasTitle && $(id("title")).value.length > c.maxTitle) return bad(id("title"), `Título excede ${c.maxTitle} caracteres.`);
+  return null;
+}
+function chValidate(k){
+  const p = chProblem(k);
+  if (p){ chResult(k).className = "result err"; chResult(k).textContent = p.msg; }
+  return !p;
 }
 
-async function chSend(k, confirmFlag){
-  const btn = $(`f-${k}-go`), res = $(`f-${k}-result`);
-  btn.disabled = true; res.className = "result"; res.textContent = "Enviando…";
+// O formulário de uma rede, pronto pra mandar (falta só o confirm).
+async function chForm(k){
+  if (k === "instagram") return igForm();
   const fd = new FormData();
   fd.append("channel", k);
   fd.append("text", $(`f-${k}-text`).value);
@@ -1188,16 +1248,25 @@ async function chSend(k, confirmFlag){
   ST[k].files.forEach((_, i) => fd.append("alts", ST[k].alts[i] || ""));
   if (DERIVED[k]) fd.append("derived_from", DERIVED[k]);   // prov:wasDerivedFrom
   fd.append("is_posted", $(`f-${k}-posted`).checked ? "true" : "false");
+  return fd;
+}
+
+// Saiu, mas a resposta da rede se perdeu: sem o número do post, também não há link.
+const SEM_LINK = " (a rede não devolveu o link)";
+async function chSend(k, confirmFlag){
+  const btn = $(`f-${k}-go`), res = $(`f-${k}-result`);
+  btn.disabled = true; res.className = "result"; res.textContent = "Enviando…";
+  const fd = await chForm(k);
   fd.append("confirm", confirmFlag ? "true" : "false");
   try {
-    const r = await fetch("/api/publish", { method: "POST", body: fd });
+    const r = await fetch("/api/publish", { method: "POST", headers: Pedido.deQuemCuida(), body: fd });
     const j = await respJson(r);
-    if (!j.ok){ res.className = "result err"; res.textContent = "Erro: " + j.error; }
+    if (!j.ok){ res.className = "result err"; res.textContent = "Erro: " + j.error; if (j.unpaid) Pedido.mudou(); }
     else {
-      const p = j.result || {};
-      if (p.id && !p.dry_run) postou(k);
+      const p = j.result || {}, saiu = fd.get("is_posted") === "true" && !p.dry_run;
+      if (saiu) postou(k);
       let msg = p.dry_run ? `✅ DRY-RUN (não enviou pro ${CH[k].label}). `
-              : p.id != null ? `✅ Publicado!${p.permalink ? " " + p.permalink : ""}\n` : "✅ Rascunho salvo.\n";
+              : saiu ? `✅ Publicado!${p.id ? (p.permalink ? " " + p.permalink : "") : SEM_LINK}\n` : "✅ Rascunho salvo.\n";
       if (j.warning) msg = "⚠️ " + j.warning + "\n" + msg;
       const v = j.validation || {};
       if (v.ran) msg += v.conforms ? "SHACL: conforme ✔" : "SHACL VIOLAÇÕES:\n- " + v.violations.join("\n- ");
@@ -1225,10 +1294,10 @@ async function loadRecent(k){
     const label = escapeHtml(a.title || a.text || "(sem texto)");
     const img = a.thumb ? `<img src="${escapeHtml(a.thumb)}" alt="">` : "";
     const pill = a.is_posted ? "" : '<span class="draftpill">rascunho</span>';
-    const link = linkOut(a.permalink) && ` <a ${linkOut(a.permalink)}>abrir</a>`;
+    const href = safeHref(a.permalink), link = href ? ` <a href="${href}" target="_blank" rel="noopener">abrir</a>` : "";
     // ✕ só quando o servidor diz que dá: rascunho, ou publicado há <24h num
-    // canal com des-envio (Telegram/Mastodon/WhatsApp/Agenda).
-    const del = a.deletable ? `<button class="rdel" data-iri="${escapeHtml(a.iri)}"
+    // canal com des-envio (Telegram/Mastodon/WhatsApp/Agenda). Com pedido, só o próprio.
+    const del = a.deletable && Pedido.podeApagar(a.iri) ? `<button class="rdel" data-iri="${escapeHtml(a.iri)}"
         title="apagar (rascunho, ou publicado há menos de 24h)">✕</button>` : "";
     const load = k === "universal" ? `<button class="rload" data-i="${i}"
         title="reabrir este post no editor (texto, imagens e alts)">↺ carregar</button>` : "";
@@ -1238,6 +1307,7 @@ async function loadRecent(k){
   host.querySelectorAll(".rload").forEach(b => b.addEventListener("click", () =>
     loadUniversal(items[+b.dataset.i])));
   host.querySelectorAll(".rdel").forEach(b => b.addEventListener("click", async () => {
+    if (!Pedido.direto()) return Pedido.apaga(k);
     if (b.dataset.arm !== "1"){            // 1º clique arma, 2º confirma
       b.dataset.arm = "1"; b.textContent = "confirma?";
       setTimeout(() => { b.dataset.arm = ""; b.textContent = "✕"; }, 4000);
@@ -1245,7 +1315,7 @@ async function loadRecent(k){
     }
     b.disabled = true; b.textContent = "…";
     const fd = new FormData(); fd.append("iri", b.dataset.iri);
-    const j = await respJson(await fetch("/api/announcements/delete", { method: "POST", body: fd }));
+    const j = await respJson(await fetch("/api/announcements/delete", { method: "POST", headers: Pedido.deQuemCuida(), body: fd }));
     if (j.ok && UNI_SAVED && UNI_SAVED.iri === b.dataset.iri) UNI_SAVED = null;   // matriz apagada: não reusar
     const res = $(`f-${k}-result`);
     if (res){
@@ -1278,7 +1348,8 @@ async function copyAcross(from){
   const res = from === "instagram" ? $("result") : $(`f-${from}-result`);
   res.className = "result"; res.textContent = "📋 Copiando (encaixando as imagens)…";
 
-  for (const k of ORDER.filter(k => k !== from && k !== "universal")){
+  for (const k of ORDER.filter(k => k !== from && k !== "universal" && Pedido.usa(k))){
+    Pedido.segue(k);
     if (k === "instagram"){
       $("caption").value = text.slice(0, MAX);
       if (srcFiles.length){
@@ -1289,7 +1360,7 @@ async function copyAcross(from){
         await Promise.all(files.map((_, i) => refreshPreview("instagram", i)));
         idx = 0;
         igAlts = srcAlts.slice(0, files.length);
-        $("imgHint").textContent = `${files.length} imagem(ns) — ordem do carrossel.`;
+        $("imgHint").textContent = `${quantas(files.length)} — ordem do carrossel.`;
         igMediaHints(); renderAlts("instagram");
       }
       render();
@@ -1325,21 +1396,19 @@ function chRender(k){
   const u = ST[k] ? ST[k].urls : [];
   const now = new Date().toLocaleTimeString("pt-BR", {hour:"2-digit", minute:"2-digit"});
   let html = "";
-  if (k === "universal"){
+  if (k === "universal" && !Pedido.direto()){
+    html = `<div class="pv"><div class="pbody" style="padding:14px">Abra a aba de uma rede pra ver como o anúncio fica nela.</div></div>`;
+  } else if (k === "universal"){
     // plano de derivação: o que cada canal vai receber com os blocos atuais
-    const blocks = uniBlocks();
     const rows = allPub().map(kk => {
       const c = kk === "instagram"
         ? { label: "Instagram", icon: "📷", maxImages: 10 } : CH[kk];
-      const limit = chMaxText(kk);
-      let text2 = "";
-      for (const b of blocks){ if (text2.length + b.length > limit) break; text2 += b; }
       const ratio = (CFG.media[kk] || {}).recommended_ratio;
       const nImg = c.video ? 0 : Math.min(UNI.files.length, c.maxImages || 0);
       const midia = c.video ? "vídeo à parte"
         : nImg ? `${nImg} img${ratio ? " → " + ratioLabel(ratio) : ""}` : "—";
       return `<tr><td style="padding:3px 0">${c.icon} ${c.label}</td>
-        <td>${text2.length}/${limit}</td><td>${midia}</td></tr>`;
+        <td>${uniText(kk).length}/${chMaxText(kk)}</td><td>${midia}</td></tr>`;
     }).join("");
     html = `<div class="pv"><div class="pbody" style="padding:14px">
       <b>🌐 Plano de derivação</b>
@@ -1587,12 +1656,12 @@ function imgArrays(k){
 function imgRefresh(k){
   if (k === "instagram"){
     $("imgHint").textContent = files.length
-      ? `${files.length} imagem(ns) — ordem do carrossel.`
+      ? `${quantas(files.length)} — ordem do carrossel.`
       : "A ordem dos arquivos é a ordem do carrossel.";
     igMediaHints(); render();
   }
   else if (k === "universal"){
-    $("f-universal-imghint").textContent =
+    if (Pedido.direto()) $("f-universal-imghint").textContent =
       `${UNI.files.length} imagem(ns) — encaixadas por canal ao derivar.`;
     uniUpdate();
     if (cur === "universal") chRender("universal");
@@ -1626,6 +1695,7 @@ function imgMove(k, i, d){
 // é reencodado JPEG na entrada, mantendo a proporção — por isso o seletor
 // pode aceitar image/* em toda aba. Zera o input pra repetir o mesmo arquivo.
 async function imgAppend(k, input, cap){
+  if (!Pedido.direto()) return Pedido.poeImagens(k, input, cap);
   const [fs, us, as, hints] = imgArrays(k);
   const room = Math.max(0, cap - fs.length);
   const add = Array.from(input.files).slice(0, room);
@@ -1698,7 +1768,7 @@ function renderAlts(k){
       const small = await downscaleForAlt(fileList[i]);
       const fd = new FormData(); fd.append("image", small);
       fd.append("context", altContext(k));   // texto do anúncio ajuda a nomear o que aparece
-      const j = await respJson(await fetch("/api/alt-suggest", { method: "POST", body: fd }));
+      const j = await respJson(await fetch("/api/alt-suggest", { method: "POST", headers: Pedido.deQuemCuida(), body: fd }));
       if (j.ok){
         altList[i] = j.alt;
         const inp = host.querySelector(`.altin[data-i="${i}"]`);
@@ -2101,6 +2171,7 @@ let urls = [];      // object URLs
 let idx = 0;
 
 function igMediaHints(){
+  if (!Pedido.direto()) return;
   const media = CFG.media.instagram || {}, hint = $("imgHint");
   const warns = [];
   files.forEach((f, i) => {
@@ -2180,7 +2251,7 @@ function render(){
   c.classList.toggle("over", cap.length > MAX);
 
   $("postedLabel").textContent = posted ? "Publicar no Instagram" : "Salvar rascunho";
-  $("go").textContent = posted ? "Publicar" : "Salvar rascunho";
+  $("go").textContent = posted ? Pedido.rotulo("instagram") : "Salvar rascunho";
 }
 
 window.step = (d) => { idx += d; render(); };
@@ -2192,16 +2263,9 @@ $("images").addEventListener("change", (e) => imgAppend("instagram", e.target, 1
 $("copy-instagram").addEventListener("click", () => copyAcross("instagram"));
 $("adjust-instagram").addEventListener("click", () => openAdjuster("instagram"));
 
-function validateForm(){
-  const res = $("result");
-  if(files.length === 0){ res.className="result err"; res.textContent="Selecione ao menos uma imagem."; return false; }
-  if($("caption").value.length > MAX){ res.className="result err"; res.textContent="Legenda excede 2150 caracteres."; return false; }
-  return true;
-}
+function validateForm(){ return chValidate("instagram"); }
 
-async function sendPublish(confirm){
-  const btn = $("go"), res = $("result");
-  btn.disabled = true; res.className="result"; res.textContent="Enviando…";
+async function igForm(){
   const fd = new FormData();
   fd.append("channel", "instagram");
   // recorte NÃO-destrutivo: o corte (hint) é aplicado agora, na exportação
@@ -2216,17 +2280,24 @@ async function sendPublish(confirm){
   fd.append("location_id", $("location_id").value);
   fd.append("location_url", $("location_url").value);
   fd.append("is_posted", $("is_posted").checked ? "true" : "false");
+  return fd;
+}
+
+async function sendPublish(confirm){
+  const btn = $("go"), res = $("result");
+  btn.disabled = true; res.className="result"; res.textContent="Enviando…";
+  const fd = await igForm();
   fd.append("confirm", confirm ? "true" : "false");
 
   try {
-    const r = await fetch("/api/publish", { method:"POST", body: fd });
+    const r = await fetch("/api/publish", { method:"POST", headers: Pedido.deQuemCuida(), body: fd });
     const j = await respJson(r);
-    if(!j.ok){ res.className="result err"; res.textContent="Erro: " + j.error; }
+    if(!j.ok){ res.className="result err"; res.textContent="Erro: " + j.error; if (j.unpaid) Pedido.mudou(); }
     else {
-      const ig = j.instagram || {};
-      if (ig.id && !ig.dry_run) postou("instagram");
+      const ig = j.instagram || {}, saiu = fd.get("is_posted") === "true" && !ig.dry_run;
+      if (saiu) postou("instagram");
       let msg = ig.dry_run ? "✅ DRY-RUN (não postou no Instagram). " :
-                ig.id != null ? `✅ Publicado! ${ig.permalink}\n` : "✅ Rascunho salvo.\n";
+                saiu ? `✅ Publicado!${ig.id ? " " + ig.permalink : SEM_LINK}\n` : "✅ Rascunho salvo.\n";
       if (j.warning) msg = "⚠️ " + j.warning + "\n" + msg;
       const v = j.validation || {};
       if(v.ran) msg += v.conforms ? "SHACL: conforme ✔" : "SHACL VIOLAÇÕES:\n- " + v.violations.join("\n- ");
@@ -2242,6 +2313,7 @@ async function sendPublish(confirm){
 
 $("go").addEventListener("click", () => {
   if(!validateForm()) return;
+  if(!Pedido.direto()) return Pedido.rede("instagram");
   const live = $("is_posted").checked && !DRY;   // a real post to Instagram?
   if(live){ $("confirmBar").classList.add("show"); }  // require explicit confirm
   else { sendPublish(false); }                        // dry-run / draft: go straight
@@ -2256,17 +2328,18 @@ async function loadGrid(){
   const grid = $("postsGrid"), empty = $("gridEmpty");
   empty.style.display = posts.length ? "none" : "block";
   grid.innerHTML = posts.map(p => {
+    const link = safeHref(p.permalink), href = link ? `href="${link}" target="_blank" rel="noopener"` : "";
     const img = p.thumb ? `<img src="${escapeHtml(p.thumb)}" alt="">` : '<div class="empty"></div>';
     const delAttrs = p.deletable ? "" :
       `disabled title="engajamento alto (${p.likes}♡ ${p.comments}💬 ${p.views} views) — não removível"`;
     return `<div class="gcell">
-      <a ${linkOut(p.permalink)}>${img}</a>
+      <a ${href}>${img}</a>
       <div class="meta">♡${p.likes} 💬${p.comments}${p.views?` ▶${p.views}`:""}</div>
-      <button class="del" data-sc="${escapeHtml(p.shortcode)}" ${delAttrs}>✕</button>
+      ${Pedido.podeApagar(p.iri) ? `<button class="del" data-sc="${escapeHtml(p.shortcode)}" ${delAttrs}>✕</button>` : ""}
     </div>`;
   }).join("");
   grid.querySelectorAll(".del:not([disabled])").forEach(btn =>
-    btn.addEventListener("click", () => removePost(btn.dataset.sc, btn.closest(".gcell"))));
+    btn.addEventListener("click", () => Pedido.direto() ? removePost(btn.dataset.sc, btn.closest(".gcell")) : Pedido.apaga("instagram")));
 }
 
 function gridMsg(kind, text){
@@ -2281,7 +2354,7 @@ async function removePost(shortcode, cell){
   gridMsg("ok", "Removendo…");
   const fd = new FormData(); fd.append("shortcode", shortcode);
   try {
-    const j = await respJson(await fetch("/api/posts/delete", { method:"POST", body: fd }));
+    const j = await respJson(await fetch("/api/posts/delete", { method:"POST", headers: Pedido.deQuemCuida(), body: fd }));
     if(!j.ok){
       if(cell) cell.classList.remove("removing");
       gridMsg("err", "Erro: " + (j.error || "falha ao remover."));
@@ -2298,10 +2371,19 @@ async function removePost(shortcode, cell){
   }
 }
 
+// Assim não dá pra seguir: diz por quê na faixa embaixo do título.
+function recarregue(porque, naoAdianta){
+  $("faixa").hidden = false;
+  $("faixaTexto").textContent = porque;
+  if (naoAdianta) return;
+  $("faixaBotoes").innerHTML = '<button type="button" class="pd-bt">Recarregar</button>';
+  $("faixaBotoes").onclick = () => location.reload();
+}
+
 // ── bootstrap: config → abas → painéis ──
 fetch("/api/config").then(r=>r.json()).then(c=>{
   DRY = !!c.dry_run;
-  CFG = { channels: c.channels || {}, media: c.media || {}, alt_ai: !!c.alt_ai };
+  CFG = { channels: c.channels || {}, media: c.media || {}, alt_ai: !!c.alt_ai, access: c.access };
   if(c.ig_user && !/^\d+$/.test(c.ig_user)){ $("confirmAcct").textContent = c.ig_user; $("acct").textContent = c.ig_user; }
   if(DRY){ const h=document.createElement("div"); h.className="hint";
     h.textContent="Modo DRY-RUN: não publica em canal nenhum (ideal pra testar local)."; $("go").after(h); }
@@ -2324,10 +2406,19 @@ fetch("/api/config").then(r=>r.json()).then(c=>{
   setTab("universal");
   usoComeca();
   creditosComeca();
-  importFromAmora();
+  // Fora do modo livre, publicar depende dos outros scripts e de um navegador que abra a folha. Sem isso a
+  // página funciona como no livre, só que sem publicar.
+  const velho = !window.HTMLDialogElement || !HTMLDialogElement.prototype.showModal;
+  if (c.access && c.access.mode !== "livre" && (velho || Pedido.semScript || typeof Rascunho === "undefined")){
+    CFG.access = null;
+    document.querySelectorAll(".publish").forEach(b => { b.disabled = true; });
+    return recarregue(velho ? "Este navegador é antigo demais pra publicar por aqui. Abra o sabiá em outro."
+      : "Uma parte da página não chegou: não dá pra publicar, e o que você escrever não fica guardado. Recarregue a página.", velho);
+  }
+  Pedido.comeca().finally(importFromAmora);   // no modo livre, comeca não faz nada
 }).catch(()=>{ buildUniversalPane();
   ORDER.filter(k => k !== "universal" && k !== "instagram").forEach(buildPane);
-  buildTabs(); setTab("universal"); usoComeca(); creditosComeca(); importFromAmora(); });
+  buildTabs(); setTab("universal"); usoComeca(); creditosComeca(); importFromAmora(); Pedido.semResposta(); });
 
 render();
 loadGrid();
